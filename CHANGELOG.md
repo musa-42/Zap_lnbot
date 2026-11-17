@@ -1,5 +1,18 @@
 # Changelog — Zap Wallet Bot
 
+## v3.4 (2026-11-18)
+
+- Trade fees (0.5% seller fee) auto-sent to the owner wallet on settlement,
+  reusing the admin fee-send machinery (atomic claim, payment-id bind,
+  conflict invalidation); ambiguous outcomes hold with an admin alert
+- Owner fee-due notice on trade settlement
+- «🔒 بستن اتاق» (close-room) button on the completed-trade rating prompt —
+  one-way per-party chat-off, no reopen
+- P2P admin panel trimmed to actionable sections (disputes/cases and fees);
+  informational-only sections removed
+- Fix: NameError in deposit notification from the «ساتوشی» i18n pass, plus a
+  scope audit for bare names at call sites
+
 ## v3.3 (2026-11-10)
 
 - Complete Persian (FA) localization: payment summary/success, reports and

@@ -1,7 +1,7 @@
 """P2P exchange section for Zap_lnBot (public or P2P_TEST_USERS allowlist).
 
 Design (owner-approved v3):
-- Escrow: dedicated wallet, seed path from P2P_ESCROW_SEED_PATH (chmod 600),
+- Escrow: dedicated wallet, seed at /root/mzap/.p2p_escrow_seed (chmod 600),
   storage ./.p2p_escrow. Seller locks sats+fee with a zero-fee internal spark
   send; release pays the buyer's in-bot wallet directly; fee (0.5%) sweeps to
   the owner (DONATE_USER_ID). All wallet plumbing reuses the bot's own
@@ -44,15 +44,13 @@ async def offloop(coro):
         loop.close()
 
 DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'p2p.db')
-ESCROW_SEED_PATH = os.getenv('P2P_ESCROW_SEED_PATH') or os.path.join(
-    os.path.dirname(os.path.abspath(__file__)), '.p2p_escrow_seed')
+ESCROW_SEED_PATH = '/root/mzap/.p2p_escrow_seed'
 ESCROW_STORAGE_DIR = './.p2p_escrow'
 
 FEE_BPS = 50                      # 0.5% — seller pays
 LOCK_WAIT_SECS = 30 * 60          # taken, seller never locked -> back to market
 FIAT_TIMEOUT_SECS = 2 * 3600      # locked, buyer silent -> warning
 RELEASE_TIMEOUT_SECS = 24 * 3600  # fiat confirmed, seller silent -> auto dispute
-FEE_MAX_TRIES = 5
 
 # trade stages
 ST_LOCKING = 'locking'
@@ -71,7 +69,7 @@ _db = None
 _escrow = None
 _escrow_lock = asyncio.Lock()
 _last_panel = {}   # uid -> (chat_id, msg_id) last buttoned p2p panel
-P2P_LIST_CHANNEL = int(os.getenv('P2P_LIST_CHANNEL', '0') or 0)   # «Zap P2P list» public order channel
+P2P_LIST_CHANNEL = -1004462652956   # «Zap P2P list» public order channel
 _mem_wiz = {}       # in-process fallback
 _db_wiz_ready = False
 
@@ -228,7 +226,7 @@ CREATE TABLE IF NOT EXISTS escrow_trade_notices (
 ''')
         # Import previous reviews and unresolved alerts without losing history.
         db.execute("INSERT OR IGNORE INTO escrow_reviews SELECT id,reviewed_by,reviewed_at,review_note FROM escrow_events WHERE reviewed_by IS NOT NULL AND reviewed_at IS NOT NULL AND review_note IS NOT NULL")
-        db.execute("INSERT OR IGNORE INTO escrow_alerts(event_id,direction,amount,status) SELECT o.event_id,o.direction,o.amount,o.status FROM escrow_observations o JOIN escrow_events e ON e.id=o.event_id WHERE o.direction='RECEIVE' OR o.status IN ('FAILED','ID_REUSED') OR e.conflict=1")
+        db.execute("INSERT OR IGNORE INTO escrow_alerts(event_id,direction,amount,status) SELECT o.event_id,o.direction,o.amount,o.status FROM escrow_observations o JOIN escrow_events e ON e.id=o.event_id WHERE (o.direction='RECEIVE' AND o.status='COMPLETED') OR o.status IN ('FAILED','ID_REUSED') OR e.conflict=1")
         cols = {r[1] for r in db.execute('PRAGMA table_info(orders)').fetchall()}
         if 'ttl_secs' not in cols:
             db.execute('ALTER TABLE orders ADD COLUMN ttl_secs REAL')
@@ -298,8 +296,8 @@ def set_agreed(uid):
 def _bot():
     """The RUNNING bot module.
 
-    The service executes zap_wallet_bot_v32.py as __main__; a plain
-    `import zap_wallet_bot_v32` here creates a SECOND module instance with
+    The service executes zap_wallet_bot_v31.py as __main__; a plain
+    `import zap_wallet_bot_v31` here creates a SECOND module instance with
     cipher_suite=None (seeds fail to decrypt → "invalid word count: 1") and an
     empty active_user_connections. Always resolve the live __main__ first.
     """
@@ -307,8 +305,8 @@ def _bot():
     m = sys.modules.get('__main__')
     if m is not None and hasattr(m, 'get_wallet'):
         return m
-    import zap_wallet_bot_v32
-    return zap_wallet_bot_v32
+    import zap_wallet_bot_v31
+    return zap_wallet_bot_v31
 
 
 def p2p_public():
@@ -380,15 +378,12 @@ def unban_user(uid):
 
 TXT = {
  'fa': {
-  'holds_title': 'عملیات متوقف‌شده: سوابق کیف پول را بررسی کنید؛ نتیجه نامعلوم را دوباره ارسال نکنید.',
-  'events_title': 'رویدادهای بدون انتساب یا متناقض؛ بررسی وجهی جابه‌جا نمی‌کند.',
   'event_missing': 'رویداد پیدا نشد.', 'event_detail': 'رویداد #{id}\nشناسه پرداخت: {pid}\n{direction} {amount} · {status}\nتناقض: {conflict}\nمشاهدات:\n{evidence}\nبررسی: {review}\nهویت اثبات نشده؛ بررسی به معنی انتساب یا انتقال وجه نیست.',
-  'not_reviewed': 'بررسی نشده', 'record_evidence': 'ثبت مدرک', 'events_back': '« رویدادها',
+  'not_reviewed': 'بررسی نشده', 'record_evidence': 'ثبت مدرک',
   'event_review_prompt': 'مدرک را بدون اطلاعات محرمانه بفرستید. فقط بررسی ثبت می‌شود و پولی جابه‌جا نمی‌شود.',
   'event_review_saved': 'مدرک ثبت شد؛ رویداد بدون انتساب می‌ماند و پولی جابه‌جا نشده.',
   'event_review_failed': 'بررسی ثبت نشد: مدرک خالی، قبلاً بررسی‌شده یا دسترسی نامعتبر.',
-  'holds_panel': 'عملیات متوقف', 'events_panel': 'بررسی رویدادهای اسکرو',
-  'next': 'بعدی', 'admin_back': '« پنل', 'holds_back': '« موارد متوقف', 'cancel_admin': 'انصراف',
+  'admin_back': '« پنل', 'cancel_admin': 'انصراف',
   'admin_only': 'فقط ادمین', 'trade_missing': 'معامله پیدا نشد.', 'unknown': 'نامعلوم',
   'hold_detail': 'معامله #{id} · {stage}\nخریدار: {buyer} · فروشنده: {seller}\nشناسه قفل: {lock}\nشناسه پرداخت: {payout}\nشناسه بازگشت: {refund}\nکارمزد: {fee} · تلاش‌ها: {tries} · شناسه: {fee_id}\nنتیجه نامعلوم را نگه دارید؛ نبود شناسه اثبات عدم پرداخت نیست.',
   'send_fee': 'ارسال کارمزد (یک تلاش)',
@@ -415,8 +410,6 @@ TXT = {
   'adm_st_mod': '• بن‌شده‌ها: {banned} · ادمین‌ها: {admins}',
   'adm_attention_title': '🚨 نیازمند رسیدگی:',
   'adm_attn_disputes': '⚖️ {n} اختلاف باز',
-  'adm_attn_holds': '🛑 {n} عملیات متوقف',
-  'adm_attn_events': '🔍 {n} رویداد در انتظار بررسی',
   'adm_disputes_btn': '⚖️ اختلاف‌های باز', 'adm_disputes_empty': '✅ اختلاف بازی وجود نداره.',
   'adm_disputes_title': '⚖️ اختلاف‌های باز ({n}):',
   'adm_dispute_card': '#{id} · {sats} ساتوشی · {price}\n🛒 {buyer} / 💸 {seller} · ⏳ {age}',
@@ -469,6 +462,7 @@ TXT = {
   'trade_notice_refund': 'معامله #{id}: بازگشت وجه با بررسی مدیر ثبت شد.',
   'trade_notice_invalidated': 'معامله #{id}: مدارک متناقض است؛ نتیجه نامعتبر و نیازمند بررسی است. پرداخت قبلی قابل برگشت خودکار نیست.',
   'trade_notice_settlement_held': 'معامله #{id}: سند تکمیل تسویه ناقص است؛ تسویه خودکار انجام نشد و نیازمند بررسی مدیر است.',
+  'trade_notice_fee_due': '✅ معامله #{id} تسویه شد — کارمزد {fee} {unit} برای دریافت آماده‌ست (پنل ادمین › کارمزدها)',
 
 
   'home_title': '🤝 معاوضه ساتوشی',
@@ -498,6 +492,11 @@ TXT = {
   'mine_canceled': '⛔️ لغو شد',
   'mine_expired': '⏳ مهلتش تموم شد',
   'my_canceled_ok': '⛔️ سفارشت لغو شد و از بازار برداشته شد.',
+  'close_ord_btn': 'بستن سفارش',
+  'close_ord_sure': '🔒 این سفارش رو از بازار برمی‌داری؟\n\nدیگه کسی نمی‌تونه برداشتش کنه و پستش هم از کانال حذف می‌شه.\n\nمطمئنی؟',
+  'close_ord_yes': '⛔️ آره، ببندش',
+  'close_ord_done': '⛔️ سفارشت بسته شد و از بازار برداشته شد.',
+  'close_ord_taken': '🤝 این سفارش الان وسط یه معامله‌ست؛ تا معامله تموم بشه نمی‌تونی ببندیش.',
   'you_are_seller': '💸 تو فروشنده‌ای',
   'you_are_buyer': '🛒 تو خریداری',
   'fee_l': '💸 کارمزد ۰.۵٪ (از فروشنده)',
@@ -543,7 +542,7 @@ TXT = {
   'adm_lock_auto': '✅ p2p: قفل معامله #{id} با مبلغ یکتای {amount} ساتوشی به‌صورت خودکار تأیید شد.',
   'fiat_timeout_dispute': '⚖️ مهلت تأیید واریز گذشته؛ پرونده برای بررسی به ادمین رفت. پول خودکار برگشت نمی‌خورد.',
   'busy_fiating': '⏳ ثبت «واریز کردم»…',
-  'room_close': '🗑 بستن اتاق معامله',
+  'room_close': '🔒 بستن اتاق',
   'room_closed': '🗑 اتاق معاوضه بسته شد. ساتوشی‌ها تو ولتته — برای معامله بعدی «🤝 P2P» رو بزن.',
   'rate_ask': '⭐ این معاوضه چطور بود؟ به طرف مقابل امتیاز بده:',
   'rate_done': '⭐ امتیازت ثبت شد — ممنون!',
@@ -650,15 +649,12 @@ TXT = {
   'rate_line': '📈 نرخ: {src}{ptag}',
  },
  'en': {
-  'holds_title': 'Held operations: investigate authoritative wallet records. Never resend unknown outcomes.',
-  'events_title': 'Unattributed or conflicting events. Review records only; no funds will move.',
   'event_missing': 'Event not found.', 'event_detail': 'Event #{id}\nPayment ID: {pid}\n{direction} {amount} · {status}\nConflict: {conflict}\nObservations:\n{evidence}\nReview: {review}\nIdentity is not proven. Reviewing does not attribute or move funds.',
-  'not_reviewed': 'not reviewed', 'record_evidence': 'Record evidence', 'events_back': '« Events',
+  'not_reviewed': 'not reviewed', 'record_evidence': 'Record evidence',
   'event_review_prompt': 'Send an evidence note (no secrets). This records a review only; no attribution or payment.',
   'event_review_saved': 'Evidence recorded. Event remains unassigned; no funds moved.',
   'event_review_failed': 'Review not recorded: missing note, already reviewed, or unauthorized.',
-  'holds_panel': 'Held operations', 'events_panel': 'Review escrow events',
-  'next': 'Next', 'admin_back': '« Admin', 'holds_back': '« Holds', 'cancel_admin': 'Cancel',
+  'admin_back': '« Admin', 'cancel_admin': 'Cancel',
   'admin_only': 'Admins only', 'trade_missing': 'Trade not found.', 'unknown': 'unknown',
   'hold_detail': 'Trade #{id} · {stage}\nBuyer: {buyer} · Seller: {seller}\nLock ID: {lock}\nPayout ID: {payout}\nRefund ID: {refund}\nFee: {fee} · Attempts: {tries} · Fee ID: {fee_id}\nHold unknown outcomes. A missing ID is not proof of non-payment.',
   'send_fee': 'Send fee (one attempt)',
@@ -680,8 +676,6 @@ TXT = {
   'adm_st_mod': '• Banned: {banned} · Admins: {admins}',
   'adm_attention_title': '🚨 Needs attention:',
   'adm_attn_disputes': '⚖️ {n} open dispute(s)',
-  'adm_attn_holds': '🛑 {n} held operation(s)',
-  'adm_attn_events': '🔍 {n} event(s) awaiting review',
   'adm_disputes_btn': '⚖️ Open disputes', 'adm_disputes_empty': '✅ No open disputes.',
   'adm_disputes_title': '⚖️ Open disputes ({n}):',
   'adm_dispute_card': '#{id} · {sats} sats · {price}\n🛒 {buyer} / 💸 {seller} · ⏳ {age}',
@@ -739,6 +733,7 @@ TXT = {
   'trade_notice_refund': 'Trade #{id}: refund settlement recorded by an administrator.',
   'trade_notice_invalidated': 'Trade #{id}: conflicting evidence invalidated the outcome; investigation required. A prior payment cannot be automatically reversed.',
   'trade_notice_settlement_held': 'Trade #{id}: settlement evidence incomplete; automatic completion held for admin review.',
+  'trade_notice_fee_due': '✅ Trade #{id} settled — a fee of {fee} {unit} is ready to collect (Admin panel › Fees)',
   'home_title': '🤝 P2P Exchange',
   'home_body': 'Trade your sats directly with people.\nThe bot only holds the funds; both sides set the price.',
   'home_fee': '💸 Fee: 0.5% from the seller',
@@ -766,6 +761,11 @@ TXT = {
   'mine_canceled': 'canceled',
   'mine_expired': 'expired',
   'my_canceled_ok': '⛔️ Order canceled.',
+  'close_ord_btn': 'Close order',
+  'close_ord_sure': '🔒 Take this order off the market?\n\nNobody can take it anymore and the channel post is removed.\n\nSure?',
+  'close_ord_yes': '⛔️ Yes, close it',
+  'close_ord_done': '⛔️ Order closed and removed from the market.',
+  'close_ord_taken': "🤝 This order is mid-trade; you can't close it until the trade finishes.",
   'you_are_seller': "💸 You're the seller",
   'you_are_buyer': "🛒 You're the buyer",
   'fee_l': '💸 Fee (from seller)',
@@ -811,7 +811,7 @@ TXT = {
   'adm_lock_auto': '✅ p2p: trade #{id} lock auto-verified by its unique amount of {amount} sats.',
   'fiat_timeout_dispute': '⚖️ Fiat confirmation timed out. The case was sent to an admin; there is no automatic refund.',
   'busy_fiating': '⏳ Confirming payment…',
-  'room_close': '🗑 Close trade room',
+  'room_close': '🔒 Close room',
   'room_closed': '🗑 Trade room closed. Your sats are in your wallet — tap "🤝 P2P" for the next trade.',
   'rate_ask': '⭐ How was this trade? Rate the counterparty:',
   'rate_done': '⭐ Rating saved — thanks!',
@@ -1091,25 +1091,88 @@ async def send_sats_from_escrow(dest_address, sats, log_tag, gate=None):
         return False, '', str(e)
 
 
+_fee_tasks = set()   # strong refs: a scheduled fee send is never GC'd mid-flight
+
+
 async def sweep_fee_to_owner(trade):
-    # shortcut: fee sends disabled until durable attribution and recovery are proven.
-    return
+    """Owner decision: trade fees AUTO-SEND to the owner wallet at settlement.
+
+    Fire-and-forget entry scheduled by finish_payout; runs the SAME shared
+    core as the admin fee button (_send_trade_fee, actor 'auto').  Every
+    outcome is terminal and failure-closed — see _auto_send_fee.  Trade-fee
+    sends only; the deposit-fee freeze (SDK limitation) is untouched."""
+    if not trade:
+        return
+    tid = trade['id']
+    try:
+        await _auto_send_fee(tid)
+    except Exception as e:
+        logging.exception('p2p auto fee send failed for trade %s', tid)
+        try:
+            await _fee_auto_fallback(tid,
+                f'❌ کارمزد معامله #{tid} ارسال نشد: خطای غیرمنتظره ({str(e)[:60]}) — در پنل ادمین › کارمزدها بررسی کن')
+        except Exception:
+            logging.exception('p2p auto fee fallback alert failed for trade %s', tid)
+
+
+async def _fee_auto_fallback(tid, text):
+    """A fee auto-send did not complete: page the owner directly and queue
+    the fee-due notice as the FALLBACK channel (deduplicated by the notices
+    primary key; delivery suppresses it for invalidated trades)."""
+    _exec('INSERT OR IGNORE INTO escrow_trade_notices(trade_id,kind,target) VALUES (?,?,?)',
+          (tid, 'fee_due', 'admin'))
+    await notify(_bot().client, admin_id(), text)
+
+
+async def _auto_send_fee(tid):
+    """Outcome matrix of the settlement auto-send (actor 'auto').
+
+    COMPLETED → bind the payment id, mark fee_paid and send the owner one
+    quiet success line — no fee-due notice.  A definite SDK failure → the
+    fee stays owed (the single attempt is claimed and never retried) with
+    a failure alert + fee-due fallback.  Everything ambiguous (PENDING,
+    exception, no payment id, invalidated before send) → HOLD: the attempt
+    row stays claimed with NO payment-id bind, never auto-retried, admin
+    alerted + fee-due fallback.  Deferral is failure — no guessed evidence."""
+    status = await _send_trade_fee(tid, 'auto')
+    if status[0] == 'not-claimable':
+        # Another actor owns the single attempt, or the trade stopped being
+        # claimable (e.g. invalidated after settlement) — nothing to do here.
+        logging.info('p2p auto fee send skipped for trade %s: not claimable', tid)
+        return
+    if status[0] == 'no-destination':
+        logging.error('p2p auto fee send held for trade %s: owner wallet unreachable', tid)
+        await _fee_auto_fallback(tid,
+            f'⚠️ کارمزد معامله #{tid} نگه داشته شد: ولت مالک در دسترس نیست — در پنل ادمین › کارمزدها بررسی کن')
+        return
+    _, ok, pid, err = status
+    if ok is True and isinstance(pid, str) and pid.strip():
+        _bind_fee_payment(tid, pid)
+        cur = _exec('UPDATE trades SET fee_paid=1, updated=? WHERE id=? AND stage=? AND fee_paid=0',
+                    (time.time(), tid, ST_DONE))
+        if cur.rowcount == 1:
+            logging.info(f'p2p fee auto-sent for trade #{tid} pid={pid}')
+            await notify(_bot().client, admin_id(), f'✅ کارمزد معامله #{tid} ولت شد')
+            return
+        # Bind-time conflicting evidence flipped the settled trade — the fee
+        # left escrow but the outcome needs manual adjudication.
+        await _fee_auto_fallback(tid,
+            f'⚠️ کارمزد معامله #{tid} نگه داشته شد: معامله پس از ارسال باطل شد — در پنل ادمین › کارمزدها بررسی کن')
+        return
+    if ok is False and isinstance(pid, str) and pid.strip():
+        # The SDK reported a terminal non-completion: no money moved.
+        await _fee_auto_fallback(tid,
+            f'❌ کارمزد معامله #{tid} ارسال نشد: {str(err)[:80]} — در پنل ادمین › کارمزدها بررسی کن')
+        return
+    # PENDING / exception / missing payment id / gate hold: outcome unknown.
+    await _fee_auto_fallback(tid,
+        f'⚠️ کارمزد معامله #{tid} نگه داشته شد: نتیجه ارسال نامطمئن ({str(err or "PENDING")[:60]}) — در پنل ادمین › کارمزدها بررسی کن')
 
 
 # ==================== escrow reconciliation ====================
-
-def _match_lock_trade(amount, pid):
-    # SDK payment IDs are documented as wallet payment IDs, not as a shared
-    # sender/receiver transfer identity. Even an equal ID is not proof of origin.
-    return None
-
-
-async def _refund_stray_lock(row, amount, pid):
-    # Attribution of an incoming Spark address payment is unproven. Never send
-    # a guessed refund from the shared wallet; hold for manual investigation.
-    await notify(_bot().client, admin_id(),
-                 f'⚠️ p2p: unverified escrow receive {pid} ({amount} sats); manual resolution required')
-
+# Attribution of an incoming Spark address payment is unproven (amount, timing,
+# intent, or an equal payment ID prove nothing). Receipts are never matched to
+# a trade or refunded on guessed evidence — see P2P_RECONCILIATION_BLOCKER.md.
 
 async def _handle_escrow_receive(amount, pid):
     logging.warning(f'p2p escrow receive {pid} ({amount}s): identity unverified; held')
@@ -1160,7 +1223,14 @@ def record_escrow_event(ptype, amount, pid, status):
             event = db.execute('SELECT * FROM escrow_events WHERE id=?', (event_id,)).fetchone()
             if observation.rowcount and previous is not None:
                 db.execute('UPDATE escrow_events SET reviewed_by=NULL, reviewed_at=NULL, review_note=NULL WHERE id=?', (event_id,))
-            if observation.rowcount and (direction == 'RECEIVE' or status == 'FAILED' or event['conflict'] or pid is None):
+            # Admin paging is terminal-state-gated: a PENDING receive can still
+            # attribute to its unique lock amount (it resolves quietly), and a
+            # PENDING send already has the payment-hold UX. Only a terminal
+            # unattributed outcome (FAILED, COMPLETED) or an anomalous
+            # (conflicting / id-less) observation queues an admin alert; the
+            # hold itself is unchanged.
+            if observation.rowcount and (status == 'FAILED' or event['conflict'] or pid is None
+                                         or (direction == 'RECEIVE' and status == 'COMPLETED')):
                 db.execute('INSERT OR IGNORE INTO escrow_alerts(event_id,direction,amount,status) VALUES (?,?,?,?)', (event_id, direction, amount, status))
             if event['conflict'] and pid:
                 db.execute('UPDATE trades SET fee_safe=0 WHERE payout_id=?', (pid,))
@@ -1296,49 +1366,82 @@ def _bind_fee_payment(tid, pid):
             raise
 
 
-async def admin_send_fee(client, uid, tid):
-    """Resolve destination, atomically validate and claim once, then send."""
-    if not is_p2p_admin(uid):
-        return 'not authorized'
+async def _send_trade_fee(tid, actor):
+    """Shared one-shot trade-fee send to the owner wallet — the admin fee
+    button and the settlement auto-send both run THIS exact path: resolve
+    the destination, atomically validate and claim once, then send through
+    the pre-send gate.  ``actor`` is the admin uid or 'auto'; it tags the
+    attempt row and the send journal line.  Returns ('sent', ok, pid, err)
+    when the send ran, else ('no-destination',) or ('not-claimable',)."""
     # Resolve the destination before the transaction: no asynchronous wallet work
     # may occur between validation/claim and starting the send.
     try:
         owner = admin_id()
         if not owner:
-            return 'held or already attempted'
+            return ('not-claimable',)
         dest = await spark_address_of(owner)
     except Exception:
         logging.exception('p2p fee destination unavailable for trade %s', tid)
-        return 'held or no send attempted'
+        return ('no-destination',)
     with _db_lock:
         db = _connect()
         db.execute('BEGIN IMMEDIATE')
         try:
             tr = db.execute('SELECT * FROM trades WHERE id=?', (tid,)).fetchone()
             proof = db.execute("SELECT a.payment_id FROM escrow_adjudications a JOIN escrow_events e ON e.id=a.event_id WHERE a.trade_id=? AND a.kind='payout' AND e.conflict=0 AND e.direction='SEND' AND e.amount=a.amount AND e.status='COMPLETED' AND e.payment_id=a.payment_id AND EXISTS (SELECT 1 FROM escrow_observations o WHERE o.event_id=e.id AND o.direction='SEND' AND o.amount=e.amount AND o.status='COMPLETED')", (tid,)).fetchone()
+            if not proof and tr and isinstance(tr['payout_id'], str) and tr['payout_id'].strip():
+                # Evidence-gated settlement (finish_payout) carries no
+                # adjudication row: its payout is proven the same way the
+                # settle transaction proved it — the trade's OWN bound id
+                # with a conflict-free journaled COMPLETED SEND of the exact
+                # version-aware expected amount and a matching observation.
+                ev = db.execute("SELECT e.payment_id, e.amount FROM escrow_events e WHERE e.payment_id=? AND e.conflict=0 AND e.direction='SEND' AND e.status='COMPLETED' AND EXISTS (SELECT 1 FROM escrow_observations o WHERE o.event_id=e.id AND o.direction='SEND' AND o.amount=e.amount AND o.status='COMPLETED')", (tr['payout_id'],)).fetchone()
+                try:
+                    if ev and int(ev['amount']) == payout_amount_of(tr):
+                        proof = ev
+                except (TypeError, ValueError):
+                    pass
             reuse = db.execute('SELECT (SELECT COUNT(*) FROM trades WHERE payout_id=?) + (SELECT COUNT(*) FROM trades WHERE refund_id=?) + (SELECT COUNT(*) FROM escrow_fee_attempts WHERE payment_id=?)', (proof['payment_id'], proof['payment_id'], proof['payment_id'])).fetchone()[0] if proof else 0
             if not tr or not proof or reuse != 1 or not tr['escrow_verified'] or (tr['safety_version'] or 0) < 1 or tr['stage'] != ST_DONE or tr['payout_id'] != proof['payment_id'] or tr['fee_paid'] or tr['fee_tries'] or not tr['fee'] or tr['fee'] < 0:
                 db.commit()
-                return 'held or already attempted'
+                return ('not-claimable',)
             if db.execute('SELECT 1 FROM escrow_fee_attempts WHERE trade_id=?', (tid,)).fetchone():
                 db.commit()
-                return 'held or already attempted'
-            db.execute('INSERT INTO escrow_fee_attempts(trade_id,admin_uid,claimed_at,amount) VALUES (?,?,?,?)', (tid, uid, time.time(), tr['fee']))
+                return ('not-claimable',)
+            db.execute('INSERT INTO escrow_fee_attempts(trade_id,admin_uid,claimed_at,amount) VALUES (?,?,?,?)',
+                       (tid, 0 if actor == 'auto' else int(actor), time.time(), tr['fee']))
             db.execute('UPDATE trades SET fee_tries=fee_tries+1 WHERE id=?', (tid,))
             db.commit()
         except Exception:
             db.rollback()
             raise
+    tag = 'autofee' if actor == 'auto' else 'adminfee'
+    ok, pid, err = await send_sats_from_escrow(dest, tr['fee'], f'{tag}#{tid}', gate=lambda: _fee_send_still_valid(tid))
+    logging.info(f'p2p fee send [{tag}] trade #{tid} actor={actor}: ok={ok} pid={pid}')
+    return ('sent', ok, pid, err)
+
+
+async def admin_send_fee(client, uid, tid):
+    """Admin-button fee send: authorization here, then the SAME shared core
+    the settlement auto-send runs (_send_trade_fee).  The send is followed
+    by the manual freeze semantics — bind the id and hold for adjudication."""
+    if not is_p2p_admin(uid):
+        return 'not authorized'
     try:
-        ok, pid, err = await send_sats_from_escrow(dest, tr['fee'], f'adminfee#{tid}', gate=lambda: _fee_send_still_valid(tid))
-        if ok == 'PENDING' or ok is True:
-            if isinstance(pid, str) and pid.strip():
-                _bind_fee_payment(tid, pid)
-                return 'held: adjudicate with completed evidence'
-        return 'held: payment ID unavailable or outcome uncertain'
+        status = await _send_trade_fee(tid, uid)
     except Exception:
         logging.exception('p2p fee attempt held for trade %s', tid)
         return 'held: outcome unknown'
+    if status[0] == 'no-destination':
+        return 'held or no send attempted'
+    if status[0] != 'sent':
+        return 'held or already attempted'
+    _, ok, pid, err = status
+    if ok == 'PENDING' or ok is True:
+        if isinstance(pid, str) and pid.strip():
+            _bind_fee_payment(tid, pid)
+            return 'held: adjudicate with completed evidence'
+    return 'held: payment ID unavailable or outcome uncertain'
 
 
 def _complete_escrow_trade(tid, payout):
@@ -1484,6 +1587,12 @@ async def _deliver_escrow_alerts(event_id=None):
         sql += ' AND event_id=?'
         args = (event_id,)
     for alert in _rows(sql + ' ORDER BY id', args):
+        if alert['direction'] == 'RECEIVE' and alert['status'] not in ('COMPLETED', 'FAILED'):
+            # transient/legacy row: a PENDING receipt never pages the admin;
+            # its terminal observation queues a fresh alert of its own.
+            _exec('UPDATE escrow_alerts SET sent_at=? WHERE id=? AND sent_at IS NULL',
+                  (time.time(), alert['id']))
+            continue
         try:
             sent = await notify(_bot().client, admin_id(),
                 T(admin_id(), 'adm_alert_event', event_id=alert["event_id"], direction=alert["direction"], amount=alert["amount"], status=alert["status"]))
@@ -1517,7 +1626,11 @@ async def deliver_trade_notices(client, tid=None):
                     continue
             elif target == 'admin':
                 who = admin_id()
-                if not who or await notify(client, who, T(who, 'trade_notice_' + kind, id=tr['id'])) is None:
+                kw = {'id': tr['id']}
+                if kind == 'fee_due':
+                    kw['fee'] = fmt(tr['fee'])
+                    kw['unit'] = sats_word(who)
+                if not who or await notify(client, who, T(who, 'trade_notice_' + kind, **kw)) is None:
                     continue
             elif target == 'room':
                 if await update_room(client, tr['id']) is False:
@@ -1893,6 +2006,11 @@ def room_buttons(uid, tr, confirm=None):
                 rows.append([_btn(T(uid, 'chat_off_btn'), f'p2p:chat:{tr["id"]}')])
             else:
                 rows.append([_btn(T(uid, 'chat_btn'), f'p2p:chat:{tr["id"]}')])
+        if st in (ST_DONE, ST_REFUNDED):
+            # settled: offer to close your side of the room (one-way, like _cb_close)
+            col = 'chat_off_seller' if uid == tr['seller'] else 'chat_off_buyer'
+            if not tr.get(col):
+                rows.append([_btn(T(uid, 'room_close'), f'p2p:close:{tr["id"]}')])
         # dispute available in every live stage (incl. payout/refund)
         if st in (ST_LOCKING, ST_LOCKED, ST_FIAT, ST_PAYOUT, ST_REFUND):
             if st in (ST_LOCKING, ST_LOCKED, ST_FIAT):
@@ -2124,9 +2242,6 @@ def maker_stats(maker_id):
     return (done['c'] if done else 0), days
 
 
-_rate_cache = {'rate': None, 'code': 'IRT', 'ts': 0}
-
-
 FIAT_FLAGS = {'IRT': '🇮🇷', 'IRR': '🇮🇷', 'USD': '🇺🇸', 'EUR': '🇪🇺',
               'TRY': '🇹🇷', 'AED': '🇦🇪', 'GBP': '🇬🇧', 'RUB': '🇷🇺'}
 
@@ -2191,7 +2306,11 @@ def market_buttons(uid, orders, idx, filt):
     is_own = bool(orders) and orders[idx]['maker'] == uid
     rows = []
     if orders:
-        rows.append([_btn(T(uid, 'take'), f'p2p:take:{orders[idx]["id"]}')])
+        if is_own:
+            # own open listing: the maker closes it here (taking own order is refused)
+            rows.append([_btn(T(uid, 'close_ord_btn'), f'p2p:closeord:{orders[idx]["id"]}')])
+        else:
+            rows.append([_btn(T(uid, 'take'), f'p2p:take:{orders[idx]["id"]}')])
     flabels = [(T(uid, 'mf_all'), 'all'), (T(uid, 'mf_sell'), 'sell'), (T(uid, 'mf_buy'), 'buy')]
     rows.append([_btn(f'« {t} »' if f == filt else t, f'p2p:mf:{f}') for t, f in flabels])
     if len(orders) > 1:
@@ -2742,7 +2861,10 @@ async def do_lock(client, uid, tid):
             # Pending, failure and unknown outcomes all remain claimed. A send
             # may have succeeded despite an error; safe reconciliation is unavailable.
             await notify(client, uid, T(uid, 'lock_held'))
-            await notify(client, admin_id(), f'⚠️ p2p #{tid}: lock {status or "unknown"} — held; safe reconciliation unavailable')
+            if _event_value(status) != 'PENDING':
+                # a merely PENDING send has the payment-hold UX and settles via
+                # the journal; only failed/unknown outcomes page the admin now.
+                await notify(client, admin_id(), f'⚠️ p2p #{tid}: lock {status or "unknown"} — held; safe reconciliation unavailable')
     except Exception as e:
         logging.error(f'p2p lock trade #{tid}: {e}')
         await notify(client, admin_id(), f'⚠️ p2p #{tid}: lock outcome unknown — manual reconciliation required')
@@ -2827,6 +2949,15 @@ async def do_release(client, uid, tid):
 _rate_msgs = {}   # (tid, uid) -> (chat_id, msg_id)
 
 
+def _rate_rows(tid, party, ratee, close=True):
+    """Rows of the settlement rating prompt; close=True appends the
+    close-room button (p2p:close reuses the per-party chat-off path)."""
+    rows = [[_btn('⭐' * i, f'p2p:rate:{tid}:{ratee}:{i}')] for i in (1, 2, 3, 4, 5)]
+    if close:
+        rows.append([_btn(T(party, 'room_close'), f'p2p:close:{tid}')])
+    return rows
+
+
 async def finish_payout(tid):
     tr = _complete_escrow_trade(tid, True)
     if not tr:
@@ -2836,14 +2967,28 @@ async def finish_payout(tid):
     other = {tr['buyer']: tr['seller'], tr['seller']: tr['buyer']}
     for party in (tr['buyer'], tr['seller']):
         ratee = other[party]
-        stars = [[_btn('⭐' * i, f'p2p:rate:{tid}:{ratee}:{i}')] for i in (1, 2, 3, 4, 5)]
+        stars = _rate_rows(tid, party, ratee)
         rate_txt = f'{T(party, "st_done")}\n\n{T(party, "rate_ask")}'
         msg = await reply_to_room(b.client, tid, party, rate_txt, buttons=stars)
         if msg:
             _rate_msgs[(tid, party)] = (msg.chat_id, msg.id)
     tr2 = get_trade(tid)
-    # sweep in background — never hold DONE/rating on a wallet call
-    asyncio.get_event_loop().create_task(sweep_fee_to_owner(tr2))
+    if (tr2['fee'] or 0) > 0 and not tr2['fee_paid']:
+        # Owner decision: the trade fee AUTO-SENDS to the owner wallet the
+        # moment the payout settles — the shared one-shot core (identical to
+        # the admin fee button) runs in the background so DONE/rating never
+        # waits on a wallet call, and the task is referenced so it cannot be
+        # GC'd mid-flight.  The fee-due notice is the FALLBACK only: the
+        # sweep queues it when the auto-send fails or holds.  Boot recovery
+        # re-enters here via _reconcile_bound_sends.
+        try:
+            task = asyncio.get_event_loop().create_task(sweep_fee_to_owner(tr2))
+            _fee_tasks.add(task)
+            task.add_done_callback(_fee_tasks.discard)
+        except Exception:
+            logging.exception('p2p auto fee send scheduling failed for trade %s', tid)
+            _exec('INSERT OR IGNORE INTO escrow_trade_notices(trade_id,kind,target) VALUES (?,?,?)',
+                  (tid, 'fee_due', 'admin'))
     await audit(b.client, tid, 'DONE (payout completed)')
     logging.info(f'p2p trade #{tid} DONE')
 
@@ -2931,7 +3076,7 @@ async def finish_refund(tid):
     other = {tr['buyer']: tr['seller'], tr['seller']: tr['buyer']}
     for party in (tr['buyer'], tr['seller']):
         ratee = other[party]
-        stars = [[_btn('⭐' * i, f'p2p:rate:{tid}:{ratee}:{i}')] for i in (1, 2, 3, 4, 5)]
+        stars = _rate_rows(tid, party, ratee)
         msg = await reply_to_room(b.client, tid, party,
                                   f'{T(party, "st_refunded")}\n\n{T(party, "rate_ask")}',
                                   buttons=stars)
@@ -3176,7 +3321,8 @@ async def sweep(client):
     # 4b) bound payout/refund ids reconcile even when the ledger check above
     # failed — settlement needs only the journaled evidence, not the wallet.
     await _reconcile_bound_sends()
-    # Automatic fee sends are disabled, including for pre-existing DONE trades.
+    # Fee auto-sends fire only at settlement time (finish_payout); trades
+    # already DONE before that are left to the admin fee panel.
 
 
 # ==================== boot ====================
@@ -3204,15 +3350,6 @@ def enabled_for_all():
 
 
 # ==================== admin panel ====================
-# Shared row filters so the panel counts always match the paged listings.
-HOLDS_WHERE = ("((stage='locking' AND (lock_sent=1 OR COALESCE(safety_version,0)=0)) "
-               "OR stage IN ('payout','refunding','invalidated') "
-               "OR (stage IN ('locked','fiat_sent','disputed') "
-               "AND (COALESCE(escrow_verified,0)=0 OR COALESCE(safety_version,0)<1)) "
-               "OR (stage='done' AND COALESCE(fee_paid,0)=0 AND COALESCE(fee,0)>0))")
-EVENTS_WHERE = "(direction='RECEIVE' OR conflict=1 OR status='FAILED')"
-
-
 def p2p_stats():
     def c(sql):
         r = _one(sql)
@@ -3226,8 +3363,6 @@ def p2p_stats():
         'fees': fees,
         'open_orders': c("SELECT COUNT(*) AS c FROM orders WHERE status='open'"),
         'disputes': c("SELECT COUNT(*) AS c FROM trades WHERE stage='disputed'"),
-        'holds': c(f"SELECT COUNT(*) AS c FROM trades WHERE {HOLDS_WHERE}"),
-        'events': c(f"SELECT COUNT(*) AS c FROM escrow_events WHERE {EVENTS_WHERE}"),
         'banned': c('SELECT COUNT(*) AS c FROM banned'),
         'admins': len(p2p_admin_ids()),
     }
@@ -3315,10 +3450,6 @@ async def admin_panel(client, uid, edit_event=None):
     attention = []
     if st['disputes']:
         attention.append(T(uid, 'adm_attn_disputes', n=st['disputes']))
-    if st['holds']:
-        attention.append(T(uid, 'adm_attn_holds', n=st['holds']))
-    if st['events']:
-        attention.append(T(uid, 'adm_attn_events', n=st['events']))
     header = (T(uid, 'adm_attention_title') + '\n' + '\n'.join(attention) + '\n\n') if attention else ''
     text = (header + T(uid, 'adm_panel_title') + '\n'
             + T(uid, 'adm_st_trades', trades=st['trades'], done=st['done']) + '\n'
@@ -3331,8 +3462,6 @@ async def admin_panel(client, uid, edit_event=None):
         return f'{label} ({n})' if n else label
     buttons = [
         [_btn(_badge(T(uid, 'adm_disputes_btn'), st['disputes']), 'p2p:adm:disputes')],
-        [_btn(_badge(T(uid, 'events_panel'), st['events']), 'p2p:admevents:0')],
-        [_btn(_badge(T(uid, 'holds_panel'), st['holds']), 'p2p:admholds:0')],
         [_btn(T(uid, 'adm_ban_btn'), 'p2p:adm:ban'), _btn(T(uid, 'adm_banlist_btn'), 'p2p:adm:banlist')],
         [_btn(T(uid, 'adm_admins_btn'), 'p2p:adm:admins')],
         [_btn(T(uid, 'back_p2p'), 'p2p:home')],
@@ -3451,15 +3580,28 @@ async def _cb_rate(client, event, uid, data):
 
 
 async def _cb_close(client, event, uid, data):
-    """p2p:close:<tid> — drop the closer's room panel + pin, kill chat."""
-    await event.answer()
+    """p2p:close:<tid> — drop the closer's room panel + pin, kill chat.
+    Offered on the settlement rating prompt and the settled room view;
+    only a participant of a DONE/REFUNDED trade closes, exactly once."""
     try:
         tid = int(data.split(':')[2])
     except (ValueError, IndexError):
+        await event.answer()
         return  # forged callback data
     tr = get_trade(tid)
     if not tr or uid not in (tr['buyer'], tr['seller']):
+        await event.answer(T(uid, 'no_action'))
         return
+    col = 'chat_off_seller' if uid == tr['seller'] else 'chat_off_buyer'
+    # atomic: settled trade AND this side still open — mid-trade or
+    # duplicate presses refuse without touching anything
+    cur = _exec(f'UPDATE trades SET {col}=1, chat_open=0 '
+                f'WHERE id=? AND {col}=0 AND stage IN (?,?)',
+                (tid, ST_DONE, ST_REFUNDED))
+    if cur.rowcount != 1:
+        await event.answer(T(uid, 'no_action'))
+        return
+    await event.answer()
     # drop his panel (message + its pin) and kill his chat side
     panels = json.loads(tr.get('panels') or '{}')
     if str(uid) in panels:
@@ -3471,8 +3613,18 @@ async def _cb_close(client, event, uid, data):
         await _del_pin_note(client, chat_id, msg_id)
         panels.pop(str(uid), None)
         _exec('UPDATE trades SET panels=? WHERE id=?', (json.dumps(panels), tid))
-    col = 'chat_off_seller' if uid == tr['seller'] else 'chat_off_buyer'
-    _exec(f'UPDATE trades SET {col}=1, chat_open=0 WHERE id=?', (tid,))
+    # the rating prompt's close button flips to its toggled-off state: the
+    # close row is edited away, the stars stay rateable (save_rating pattern)
+    loc = _rate_msgs.get((tid, uid))
+    if loc:
+        other = tr['buyer'] if uid == tr['seller'] else tr['seller']
+        head = T(uid, 'st_refunded') if tr['stage'] == ST_REFUNDED else T(uid, 'st_done')
+        try:
+            tg = getattr(client, 'client', client)   # bot wrapper → telethon
+            await tg.edit_message(loc[0], loc[1], f'{head}\n\n{T(uid, "rate_ask")}',
+                                  buttons=_rate_rows(tid, uid, other, close=False))
+        except Exception as e:
+            logging.debug(f'p2p close-rate edit {uid}: {e}')
     await notify(client, uid, T(uid, 'room_closed'))
 
 
@@ -3754,6 +3906,51 @@ async def on_callback(client, event, data):
             await event.answer('⚠️')
         return
 
+    if data.startswith('p2p:closeord:'):
+        oid = int(data.split(':')[2])
+        o = get_order(oid)
+        if not o or o['maker'] != uid:
+            await event.answer(T(uid, 'no_action'))
+            return
+        if o['status'] == 'taken':
+            await event.answer(T(uid, 'close_ord_taken'))
+            return
+        if o['status'] != 'open':
+            await event.answer(T(uid, 'no_action'))
+            return
+        await event.answer()
+        method = f'\n💳 {T(uid, "method_l")}: {o["method"]}' if o.get('method') else ''
+        text = (f'{T(uid, "close_ord_sure")}\n\n'
+                f'{side_word(uid, o["side"])}\n'
+                f'{T(uid, "amount_l")}: {fmt(o["sats"])} {sats_word(uid)}\n'
+                f'{T(uid, "price_l")}: {o["price"]}{method}')
+        await event.edit(text, buttons=[
+            [_btn(T(uid, 'close_ord_yes'), f'p2p:closego:{oid}'),
+             _btn(T(uid, 'cancel'), 'p2p:market')]])
+        return
+
+    if data.startswith('p2p:closego:'):
+        oid = int(data.split(':')[2])
+        o = get_order(oid)
+        if not o or o['maker'] != uid:
+            await event.answer(T(uid, 'no_action'))
+            return
+        if o['status'] == 'taken':
+            # a trade claimed the order between the two taps
+            await event.answer()
+            await event.edit(T(uid, 'close_ord_taken'),
+                             buttons=[[_btn(T(uid, 'back_p2p'), 'p2p:home')]])
+            return
+        if _exec("UPDATE orders SET status='canceled' WHERE id=? AND status='open'",
+                 (oid,)).rowcount != 1:
+            await event.answer(T(uid, 'no_action'))   # stale or duplicate press
+            return
+        await event.answer('⛔️')
+        await channel_status(oid, '⛔️ بسته شد', delete=True)
+        await event.edit(T(uid, 'close_ord_done'),
+                         buttons=[[_btn(T(uid, 'back_p2p'), 'p2p:home')]])
+        return
+
     if data.startswith('p2p:take:'):
         await event.answer()
         if live_trade_of(uid):
@@ -3894,19 +4091,6 @@ async def on_callback(client, event, data):
         return
 
     # ---- پنل ادمین ----
-    if data.startswith('p2p:admholds:'):
-        if await _admin_gate(event, uid):
-            return
-        await event.answer()
-        cursor = max(0, int(data.split(':')[2]))
-        rows = _rows(f"SELECT * FROM trades WHERE id>? AND {HOLDS_WHERE} ORDER BY id LIMIT 10", (cursor,))
-        total = (_one(f"SELECT COUNT(*) AS c FROM trades WHERE {HOLDS_WHERE}") or {}).get('c') or 0
-        buttons = [[_btn(f'#{r["id"]} · {stage_label(uid, r["stage"])}', f'p2p:admhold:{r["id"]}')] for r in rows]
-        if len(rows) == 10:
-            buttons.append([_btn(T(uid, 'next'), f'p2p:admholds:{rows[-1]["id"]}')])
-        buttons.append(_back_row(uid))
-        await event.edit(f'{T(uid, "holds_panel")} ({total})\n\n{T(uid, "holds_title")}', buttons=buttons)
-        return
     if data.startswith('p2p:admhold:'):
         if await _admin_gate(event, uid):
             return
@@ -3942,7 +4126,7 @@ async def on_callback(client, event, data):
         # legacy trades resolve through the dispute case (acknowledgement path)
         if (tr['safety_version'] or 0) < 1 and tr['stage'] in (ST_LOCKED, ST_FIAT, ST_DISPUTED):
             buttons.append([_btn(T(uid, 'hold_open_case'), f'p2p:admcase:{tr["id"]}')])
-        buttons.append([_btn(T(uid, 'holds_back'), 'p2p:admholds:0')])
+        buttons.append(_back_row(uid))
         await event.edit(text, buttons=buttons, parse_mode=None)
         return
     if data.startswith('p2p:adjudicate:'):
@@ -3976,20 +4160,6 @@ async def on_callback(client, event, data):
         result = await admin_send_fee(client, uid, int(parts[2]))
         await event.respond(T(uid, 'result_held') if result.startswith('held') else T(uid, 'result_' + result.replace(' ', '_')))
         return
-    if data.startswith('p2p:admevents:'):
-        if await _admin_gate(event, uid):
-            return
-        await event.answer()
-        cursor = int(data.split(':')[2])
-        rows = _rows(f"SELECT * FROM escrow_events WHERE {EVENTS_WHERE} AND id>? ORDER BY id LIMIT 10", (max(0, cursor),))
-        total = (_one(f"SELECT COUNT(*) AS c FROM escrow_events WHERE {EVENTS_WHERE}") or {}).get('c') or 0
-        text = f'{T(uid, "events_panel")} ({total})\n\n{T(uid, "events_title")}'
-        buttons = [[_btn(f'#{r["id"]} · {r["direction"]} · {r["amount"]}', f'p2p:admevent:{r["id"]}')] for r in rows]
-        if len(rows) == 10:
-            buttons.append([_btn(T(uid, 'next'), f'p2p:admevents:{rows[-1]["id"]}')])
-        buttons.append(_back_row(uid))
-        await event.edit(text, buttons=buttons)
-        return
     if data.startswith('p2p:admevent:'):
         if await _admin_gate(event, uid):
             return
@@ -4001,7 +4171,7 @@ async def on_callback(client, event, data):
         observations = _rows('SELECT direction,amount,status FROM escrow_observations WHERE event_id=? ORDER BY observed_at', (eid,))
         evidence = '\n'.join(f'{r["direction"]} {r["amount"]} · {r["status"]}' for r in observations)
         text = T(uid, 'event_detail', id=eid, pid=row['payment_id'] or T(uid, 'unknown'), direction=row['direction'], amount=row['amount'], status=row['status'], conflict=row['conflict'], evidence=evidence, review=row['review_note'] or T(uid, 'not_reviewed'))
-        buttons = [[_btn(T(uid, 'record_evidence'), f'p2p:admreview:{eid}')], [_btn(T(uid, 'events_back'), 'p2p:admevents:0')]]
+        buttons = [[_btn(T(uid, 'record_evidence'), f'p2p:admreview:{eid}')], _back_row(uid)]
         await event.edit(text, buttons=buttons, parse_mode=None)
         return
     if data.startswith('p2p:admreview:'):

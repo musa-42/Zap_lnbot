@@ -26,6 +26,7 @@ import getpass
 import hmac
 import bcrypt
 import secrets
+import uuid
 import json
 import aiohttp
 from zap_i18n import t, get_user_lang, set_user_lang, detect_lang_code, init_i18n, LANG_NAMES, SUPPORTED_LANGS
@@ -94,7 +95,7 @@ def get_bot_token():
     """Load the bot token from env (.env), prompting at runtime as a fallback."""
     global bot_token
     print("\n" + "=" * 60)
-    print("🔐 ZAP WALLET BOT v32 — SECURE STARTUP")
+    print("🔐 ZAP WALLET BOT v31 — SECURE STARTUP")
     print("=" * 60)
 
     env_token = os.getenv('TELEGRAM_BOT_TOKEN', '').strip()
@@ -340,6 +341,53 @@ db.set_default('enc_kdf_salt', None)  # PBKDF2 salt for seed encryption (v30)
 # Create client instance (will be started later with bot token)
 # Using a placeholder - actual connection happens in main
 client = TelegramClient('bot', api_id, api_hash)
+
+# ==================== self-dispatch guard (bot must never answer itself) ====================
+# Own outgoing messages (originally Bot-API widget-caption loopbacks; today the
+# bot's own channel posts and announcements) can re-enter the MTProto stream as
+# the bot's OWN messages, and a text-shaped own message re-entered dispatch:
+# message_handler treated it as user input and replied with the main menu.
+# Global fix at the earliest dispatch point: patch client.add_event_handler
+# (every @client.on registration below goes through it) so each handler first
+# drops events that are the bot itself — event.out, or sender_id equal to
+# BOT_SELF_ID (resolved once at boot via client.get_me()). P2P escrow SDK
+# events, admin taps by Musa, user-triggered group zap announcements and
+# channel posts the bot itself makes never match the guard.
+BOT_SELF_ID = None
+_self_drop_logged = False
+
+
+def _event_is_self(event):
+    if getattr(event, 'out', False):
+        return True
+    sid = getattr(event, 'sender_id', None)
+    return BOT_SELF_ID is not None and sid is not None and sid == BOT_SELF_ID
+
+
+async def _self_guard_call(callback, event):
+    global _self_drop_logged
+    if _event_is_self(event):
+        if not _self_drop_logged:
+            _self_drop_logged = True
+            logging.info('self-dispatch guard: dropped a bot-own %s event '
+                         'before any handler ran', type(event).__name__)
+        return
+    return await callback(event)
+
+
+_orig_add_event_handler = client.add_event_handler
+
+
+def _guarded_add_event_handler(callback, event=None):
+    if getattr(callback, '_self_guard_wraps', None) is None:
+        async def _self_guarded(event, _cb=callback):
+            return await _self_guard_call(_cb, event)
+        _self_guarded._self_guard_wraps = callback
+        callback = _self_guarded
+    return _orig_add_event_handler(callback, event)
+
+
+client.add_event_handler = _guarded_add_event_handler
 
 # Store the main event loop for SDK callbacks
 main_event_loop = asyncio.get_event_loop()
@@ -793,11 +841,11 @@ fiat_rates_cache = {
 pending_zap_confirmations = {}  # {user_id: {'amount_sats': x, 'receiver_id': y, ...}}
 
 # ==================== FF.IO EXCHANGE INTEGRATION ====================
-# Env seam (item 5): ff.io credentials come from env/.env only — the public
-# copy ships no bundled credentials.
+# Env seam (item 5): current constants stay as fallbacks until the owner
+# rotates the key at ff.io (owner-decision #2). Defaults: zero behavior change.
 FFIO_API_KEY = os.getenv("FFIO_API_KEY", "")
 FFIO_API_SECRET = os.getenv("FFIO_API_SECRET", "")
-FFIO_REFCODE = os.getenv("FFIO_REFCODE", "")
+FFIO_REFCODE = os.getenv("FFIO_REFCODE", "2uyxv8mc")
 FFIO_BASE_URL = "https://ff.io/api/v2/"
 FFIO_AFFTAX = 0.5  # affiliate tax percentage
 
@@ -1890,6 +1938,78 @@ async def _safe_edit_message(chat_id, message_id, text, buttons=None):
         logging.warning(f'recheck could not edit message {message_id} in {chat_id}: {e}')
 
 
+# ==================== SEND-FLOW STATE LIFECYCLE ====================
+# 2026-11 stale-prepare incident: flow A timed out and was resolved
+# COMPLETED by the recheck; the recheck's cleanup deliberately left flow
+# A's invoice/payment_type in user_data (see below). 17s later the user
+# pasted invoice B — the paste branch stored its data only
+# `if 'payment_type' not in user_data.get(...)`, flow A's leftover key made
+# it SKIP the store, and the amount step then re-prepared invoice A. The
+# confirm re-sent A's payment hash (the network's AlreadyExists +
+# _duplicate_payment_error stopped any money movement). Rules now:
+#  - entering a NEW send flow (pasting any payment input, or the Send
+#    Lightning button) atomically resets ALL flow state below and mints a
+#    fresh flow token — a new flow never merges with leftovers;
+#  - every stashed prepare_response is stamped with the CURRENT flow token
+#    and confirm_payment_ only sends a stash whose token still matches, so
+#    a stale prepare can never be sent again even if cleanup ever regresses.
+SEND_FLOW_STATE_KEYS = (
+    'invoice', 'address', 'pay_request', 'payment_type', 'input_type',
+    'needs_amount', 'parsed_amount', 'min_sats', 'max_sats', 'amount',
+    'prepare_response', 'prepare_flow_token', 'options', 'fee', 'fees',
+    'withdraw_all', 'original_balance', 'withdraw_request',
+    'lnurl_auth_request', 'resolved_user', 'send_anonymous',
+    'password_verified', 'password_prompt_msg_id',
+)
+
+
+def _new_flow_token():
+    """Unguessable per-flow token (uuid4 hex). Equality with the token
+    stamped beside a stashed prepare_response is the ONLY thing that
+    authorizes a confirm to send that prepare."""
+    return uuid.uuid4().hex
+
+
+def _reset_send_flow_state(user_id):
+    """Atomically drop the PREVIOUS send flow's state and mint a new flow
+    token. Caller MUST hold user_lock(user_id) so reset + token are one
+    indivisible step. payment_processing is intentionally NOT reset: it is
+    the duplicate-send gate for a still-unknown outcome (money guard); the
+    bounded gate release still reopens it after the observation window."""
+    ud = user_data.get(user_id)
+    token = _new_flow_token()
+    if not isinstance(ud, dict):
+        user_data[user_id] = {'flow_token': token}
+        return token
+    for key in SEND_FLOW_STATE_KEYS:
+        ud.pop(key, None)
+    ud['flow_token'] = token
+    return token
+
+
+def _stash_prepare(user_id, prepare_response):
+    """Stash a prepared send, stamped with the CURRENT flow token.
+    confirm_payment_ refuses to send a stash whose token no longer matches
+    (stale prepare → 'pay_flow_changed' toast, never a send)."""
+    ud = user_data.get(user_id)
+    if not isinstance(ud, dict):
+        ud = user_data[user_id] = {}
+    token = ud.get('flow_token')
+    if not isinstance(token, str):
+        token = ud['flow_token'] = _new_flow_token()
+    ud['prepare_response'] = prepare_response
+    ud['prepare_flow_token'] = token
+
+
+def _flow_token_ok(user_id):
+    """True only if the stashed prepare_response belongs to the CURRENT
+    send flow (stamped token == current token)."""
+    ud = user_data.get(user_id)
+    return (isinstance(ud, dict)
+            and isinstance(ud.get('flow_token'), str)
+            and ud.get('prepare_flow_token') == ud.get('flow_token'))
+
+
 async def _payment_recheck_gate_cleanup(user_id, prepare_response, manage_gate,
                                         order_info, failed):
     """Clear duplicate-send guards ONLY after a conclusive recheck result.
@@ -1918,6 +2038,7 @@ async def _payment_recheck_gate_cleanup(user_id, prepare_response, manage_gate,
             ud['payment_processing'] = False
             if prepare_response is not None and ud.get('prepare_response') is prepare_response:
                 ud.pop('prepare_response', None)
+                ud.pop('prepare_flow_token', None)
                 user_steps.pop(user_id, None)
     except Exception as e:
         logging.warning(f'payment recheck gate cleanup failed for user {user_id}: {e}')
@@ -1930,18 +2051,24 @@ async def _payment_gate_release_after(user_id, prepare_response):
     Without this the gate stayed set forever with no user escape. The gate is
     cleared ONLY if it is still set AND the stashed prepare_response is still
     the SAME object — a newer flow built meanwhile must survive untouched.
-    This NEVER sends or retries anything; a later manual retry of the same
-    invoice will be rejected by the network and caught by
-    _duplicate_payment_error instead of double-paying silently.
+    A newer flow's entry reset may have DROPPED the stash entirely; the
+    release must still fire in that case or the gate would wedge forever
+    (retry safety unchanged: a later manual retry of the same invoice is
+    rejected by the network and caught by _duplicate_payment_error instead
+    of double-paying silently — and a stale prepare can no longer be sent
+    at all, the flow-token guard refuses it).
+    This NEVER sends or retries anything.
     """
     try:
         await asyncio.sleep(PAYMENT_GATE_RELEASE_SECS)
         async with user_lock(user_id):
             ud = user_data.get(user_id)
             if (isinstance(ud, dict) and ud.get('payment_processing')
-                    and ud.get('prepare_response') is prepare_response):
+                    and (ud.get('prepare_response') is prepare_response
+                         or 'prepare_response' not in ud)):
                 ud['payment_processing'] = False
                 ud.pop('prepare_response', None)
+                ud.pop('prepare_flow_token', None)
                 user_steps.pop(user_id, None)
                 logging.warning(
                     'payment gate auto-released after unknown-outcome window uid=%s '
@@ -2190,22 +2317,6 @@ async def format_payment_details(payment, payment_id=None, user_id=None):
         if hasattr(details, 'tx_id') and details.tx_id:
             tx_id_line = f"🔗 {t(user_id, 'rep_lbl_txid')}\n`{details.tx_id}`\n\n"
 
-    # ---- Extract all proof/hash fields from details (per type) ----
-    def _shorten(s, n=20):
-        return s if not s or len(s) <= n else s[:n] + "…"
-
-    proof_lines = []
-    dest_lines = []
-
-    def add_proof(label, value, shorten=True):
-        if value:
-            v = str(value)
-            proof_lines.append(f"{label}: `{_shorten(v) if shorten else v}`")
-
-    def add_dest(label, value):
-        if value:
-            dest_lines.append(f"{label}: `{value}`")
-
     # Payment ID (hash of the payment itself)
     payment_hash = None
     preimage = None
@@ -2279,18 +2390,15 @@ async def format_payment_details(payment, payment_id=None, user_id=None):
         msg += t(user_id, 'rep_no_proof')
 
     # ---- DESTINATION / INVOICE section ----
-    if invoice_str or dest_lines:
+    if invoice_str:
         msg += (
             f"\n━━━━━━━━━━━━━━━━━━━━\n"
             f"{t(user_id, 'rep_sec_route')}\n"
             f"━━━━━━━━━━━━━━━━━━━━\n"
         )
-        for dl in dest_lines:
-            msg += dl + "\n"
-        if invoice_str:
-            # full invoice in ONE code block — copy button copies it whole
-            inv_full = str(invoice_str)
-            msg += f"⚡ {t(user_id, 'rep_lbl_invoice')}\n```{inv_full}```\n"
+        # full invoice in ONE code block — copy button copies it whole
+        inv_full = str(invoice_str)
+        msg += f"⚡ {t(user_id, 'rep_lbl_invoice')}\n```{inv_full}```\n"
 
     msg += (
         f"\n━━━━━━━━━━━━━━━━━━━━\n"
@@ -2364,7 +2472,7 @@ class UserEventListener(EventListener):
             time_str = format_timestamp(timestamp)
 
             # Format amount with USD
-            amount_str = await format_amount_with_usd(amount, user_id)
+            amount_str = await format_amount_with_usd(amount, self.user_id)
 
             # Extract description/memo from payment details using helper
             description = extract_description_from_payment(payment)
@@ -3507,7 +3615,7 @@ async def prepare_and_show_fee(event, user_id, invoice, amount):
 
         prepare_response, fee_sats, spark_fee = await prepare_payment(user_id, invoice, amount)
 
-        user_data[user_id]['prepare_response'] = prepare_response
+        _stash_prepare(user_id, prepare_response)
         user_data[user_id]['options'] = SendPaymentOptions.BOLT11_INVOICE(prefer_spark=True, completion_timeout_secs=PAYMENT_COMPLETION_TIMEOUT_SECS)
 
         # Use spark_fee if available (even if 0), otherwise use fee_sats
@@ -4524,19 +4632,6 @@ async def callback_handler(event):
                 resp = await sdk.fetch_conversion_limits(FetchConversionLimitsRequest())
                 await event.edit(
                     t(user_id, "conv_limits", resp=resp),
-                    buttons=[[Button.inline(t(user_id, "btn_back_tools"), b"more_tools")]])
-            except Exception as e:
-                await event.edit(t(user_id, "err_bare", error=e), buttons=[[Button.inline(t(user_id, "btn_back_tools"), b"more_tools")]])
-            return
-
-        elif data == "refund_conversions":
-            await event.answer(t(user_id, "refunding_convs"))
-            try:
-                sdk = await get_wallet(user_id)
-                resp = await sdk.refund_pending_conversions()
-                n = len(getattr(resp, 'refunds', []) or [])
-                await event.edit(
-                    t(user_id, "refund_convs_done", n=n),
                     buttons=[[Button.inline(t(user_id, "btn_back_tools"), b"more_tools")]])
             except Exception as e:
                 await event.edit(t(user_id, "err_bare", error=e), buttons=[[Button.inline(t(user_id, "btn_back_tools"), b"more_tools")]])
@@ -5875,37 +5970,6 @@ async def callback_handler(event):
                 except:
                     await client.send_message(event.chat_id, msg_content, buttons=msg_buttons)
 
-        elif data == "receive_skip_memo":
-            await event.answer()
-            try:
-                invoice = await create_invoice(user_id, amount_sats=None)
-
-                # Generate QR code for invoice
-                qr_buffer = generate_qr_code(invoice)
-
-                # QR display: always delete old message and send new
-                try:
-                    msg = await event.get_message()
-                    if msg:
-                        await msg.delete()
-                except:
-                    pass
-                await client.send_file(
-                    event.chat_id,
-                    qr_buffer,
-                    force_document=False,
-                    caption=(
-                        f"{t(user_id, 'invoice_no_amount_title')}\n\n"
-                        f"`{invoice}`"
-                    ),
-                    buttons=[
-                        [Button.inline(t(user_id, "btn_set_amount"), b"receive_set_amount_no_memo")],
-                        [Button.inline(t(user_id, "btn_back"), b"receive_lightning")]
-                    ]
-                )
-            except Exception as error:
-                await event.edit(t(user_id, "err_alert_line", error=str(error)))
-
         elif data == "receive_set_amount":
             await event.answer()
             user_steps[user_id] = "receive_amount"
@@ -5985,6 +6049,13 @@ async def callback_handler(event):
         elif data == "send_lightning":
             user_steps[user_id] = "send_invoice"
             await event.answer()
+
+            # New send flow starts here (2026-11 stale-prepare incident):
+            # atomically drop any previous flow's state and mint a fresh
+            # flow token so the upcoming paste can never merge with — or
+            # re-send from — a previous flow's leftovers.
+            async with user_lock(user_id):
+                _reset_send_flow_state(user_id)
 
             # Get balance with fiat
             balance = await get_balance(user_id)
@@ -6422,6 +6493,13 @@ async def callback_handler(event):
                     return
 
                 if user_id in user_data and 'prepare_response' in user_data[user_id]:
+                    # Stale-prepare guard (2026-11 incident): a prepare from a
+                    # PREVIOUS flow must never be sent. Each flow start mints a
+                    # fresh flow token; a stash stamped with an older token is
+                    # refuse-and-toast — never a send.
+                    if not _flow_token_ok(user_id):
+                        await event.answer(t(user_id, "pay_flow_changed"))
+                        return
                     # Check if user has send password and hasn't verified it yet
                     if has_send_password(user_id) and not user_data[user_id].get('password_verified'):
                         await event.answer()
@@ -6714,7 +6792,7 @@ async def callback_handler(event):
                     elif hasattr(prepare_response, 'fee_sats'):
                         fee = prepare_response.fee_sats
 
-                    user_data[user_id]['prepare_response'] = prepare_response
+                    _stash_prepare(user_id, prepare_response)
                     user_data[user_id]['fee'] = fee
                     user_steps[user_id] = "send_confirm"
 
@@ -6741,7 +6819,7 @@ async def callback_handler(event):
                     slow_fee = fee_quote.speed_slow.user_fee_sat + fee_quote.speed_slow.l1_broadcast_fee_sat
                     medium_fee = fee_quote.speed_medium.user_fee_sat + fee_quote.speed_medium.l1_broadcast_fee_sat
                     fast_fee = fee_quote.speed_fast.user_fee_sat + fee_quote.speed_fast.l1_broadcast_fee_sat
-                    user_data[user_id]['prepare_response'] = prepare_response
+                    _stash_prepare(user_id, prepare_response)
                     user_data[user_id]['fees'] = {'slow': slow_fee, 'medium': medium_fee, 'fast': fast_fee}
                     amount_display = await format_amount_with_usd(amount, user_id)
                     await event.edit(
@@ -6851,7 +6929,7 @@ async def callback_handler(event):
                                 return
 
                             prepare_response, fee_sats = await prepare_lnurl_pay(user_id, pay_request, final_amount)
-                            user_data[user_id]['prepare_response'] = prepare_response
+                            _stash_prepare(user_id, prepare_response)
                             user_data[user_id]['fee'] = fee_sats
                             user_data[user_id]['amount'] = final_amount
 
@@ -6902,7 +6980,7 @@ async def callback_handler(event):
                             else:
                                 final_fee = fee_sats if fee_sats else 0
 
-                            user_data[user_id]['prepare_response'] = prepare_response
+                            _stash_prepare(user_id, prepare_response)
                             user_data[user_id]['options'] = SendPaymentOptions.BOLT11_INVOICE(prefer_spark=True, completion_timeout_secs=PAYMENT_COMPLETION_TIMEOUT_SECS)
                             user_data[user_id]['fee'] = final_fee
                             user_data[user_id]['amount'] = final_amount
@@ -6989,7 +7067,7 @@ async def callback_handler(event):
                         confirmation_speed=confirmation_speed
                     )
 
-                    user_data_obj['prepare_response'] = prepare_response
+                    _stash_prepare(user_id, prepare_response)
                     user_data_obj['options'] = options
                     user_data_obj['fee'] = selected_fee
                     user_data_obj['amount'] = final_amount
@@ -8460,15 +8538,11 @@ async def message_handler(event):
                 fanout = int(getattr(prep, 'fanout_fee_sat', 0) or 0)
                 utxo_fund = int(getattr(prep, 'single_utxo_funding_sat', 0) or 0)
 
-                # Save quote + leaf ids: docs say persisting leaf ids and
-                # re-quoting with ExitLeafSelection::Specific is the reliable
-                # resume path for an interrupted exit.
-                leaf_ids = [getattr(l, 'node_id', None) or getattr(l, 'leaf_id', None) or getattr(l, 'slug', None) for l in leaves]
+                # Save quote for the exit_confirm resume path (exit_prepared +
+                # exit_address are read back at confirm time).
                 user_data[user_id] = user_data.get(user_id) or {}
                 user_data[user_id]['exit_prepared'] = prep
                 user_data[user_id]['exit_address'] = addr
-                user_data[user_id]['exit_rate'] = chosen_rate
-                user_data[user_id]['exit_leaf_ids'] = [x for x in leaf_ids if x]
 
                 # Funding gate: an external on-chain UTXO is ALWAYS required
                 # when single_utxo_funding_sat > 0 — and a Spark-only balance
@@ -9169,6 +9243,15 @@ async def message_handler(event):
 
         # ==================== SEND: Parse Invoice ====================
         elif current_step == "send_invoice":
+            # 2026-11 stale-prepare incident: ANY pasted payment input
+            # starts a NEW send flow — atomically drop the previous
+            # flow's state (invoice / prepare / amount / options / fee /
+            # …) and mint a fresh flow token. Never merge with a
+            # previous flow's leftovers (the old `if 'payment_type' not
+            # in user_data` store guard let flow A's invoice survive
+            # flow B's paste and the confirm re-sent A's hash).
+            async with user_lock(user_id):
+                _reset_send_flow_state(user_id)
             try:
                 # Check if it's a username (starts with @)
                 processing_msg = None
@@ -9204,12 +9287,12 @@ async def message_handler(event):
                     min_sats = pay_request.min_sendable // MSAT_PER_SAT
                     max_sats = pay_request.max_sendable // MSAT_PER_SAT
 
-                    user_data[user_id] = {
+                    user_data[user_id].update({
                         'pay_request': pay_request,
                         'payment_type': 'lnurl',
                         'min_sats': min_sats,
                         'max_sats': max_sats
-                    }
+                    })
                     needs_amount = True
 
                 # LNURL-Pay
@@ -9217,22 +9300,22 @@ async def message_handler(event):
                     input_type_str = "LNURL-Pay"
                     min_sats = details.min_sendable // MSAT_PER_SAT
                     max_sats = details.max_sendable // MSAT_PER_SAT
-                    user_data[user_id] = {
+                    user_data[user_id].update({
                         'pay_request': details,
                         'payment_type': 'lnurl',
                         'min_sats': min_sats,
                         'max_sats': max_sats
-                    }
+                    })
                     needs_amount = True
 
                 # Bitcoin Address
                 elif isinstance(input_type, InputType.BITCOIN_ADDRESS):
                     input_type_str = "Bitcoin Address"
-                    user_data[user_id] = {
+                    user_data[user_id].update({
                         'address': details.address,
                         'payment_type': 'onchain',
                         'invoice': text
-                    }
+                    })
                     needs_amount = True
 
                 # LNURL-Withdraw
@@ -9241,12 +9324,12 @@ async def message_handler(event):
                     input_type_str = "LNURL-Withdraw"
                     min_sats = getattr(details, 'min_withdrawable', 0) // MSAT_PER_SAT
                     max_sats = getattr(details, 'max_withdrawable', 0) // MSAT_PER_SAT
-                    user_data[user_id] = {
+                    user_data[user_id].update({
                         'withdraw_request': details,
                         'payment_type': 'lnurl_withdraw',
                         'min_sats': min_sats,
                         'max_sats': max_sats
-                    }
+                    })
                     if processing_msg:
                         await processing_msg.edit(
                             t(user_id, "lnurl_wd_detected",
@@ -9267,10 +9350,10 @@ async def message_handler(event):
                     input_type_str = "LNURL-Auth"
                     domain = getattr(details, 'domain', '?')
                     action = getattr(details, 'action', None) or 'auth'
-                    user_data[user_id] = {
+                    user_data[user_id].update({
                         'lnurl_auth_request': details,
                         'payment_type': 'lnurl_auth'
-                    }
+                    })
                     msg = t(user_id, "lnurl_auth_card",
                             domain=domain, action=action)
                     auth_btns = [[Button.inline(t(user_id, "btn_confirm"), b"lnurlauth_ok"),
@@ -9281,15 +9364,19 @@ async def message_handler(event):
                         await event.respond(msg, buttons=auth_btns)
                     return
 
-                # Store invoice data if not LNURL
+                # Store invoice data for BOLT11 / unclassified inputs. The
+                # branch-entry reset above guarantees user_data holds no
+                # previous-flow payment_type here, so a fresh paste ALWAYS
+                # stores ITS invoice (classified types stored theirs above).
+                # .update (not whole-dict) keeps the freshly minted flow_token.
                 if 'payment_type' not in user_data.get(user_id, {}):
-                    user_data[user_id] = {
+                    user_data[user_id].update({
                         'invoice': invoice_text,
                         'needs_amount': needs_amount,
                         'parsed_amount': parsed_amount,
                         'input_type': input_type_str,
                         'payment_type': 'bolt11'
-                    }
+                    })
 
                 # Store resolved user info if available
                 if resolved_user_info:
@@ -9448,7 +9535,7 @@ async def message_handler(event):
                             user_id, data['pay_request'], amount
                         )
 
-                        user_data[user_id]['prepare_response'] = prepare_response
+                        _stash_prepare(user_id, prepare_response)
                         user_data[user_id]['fee'] = fee_sats
 
                         total = amount + fee_sats
@@ -9493,7 +9580,7 @@ async def message_handler(event):
                         medium_fee = fee_quote.speed_medium.user_fee_sat + fee_quote.speed_medium.l1_broadcast_fee_sat
                         fast_fee = fee_quote.speed_fast.user_fee_sat + fee_quote.speed_fast.l1_broadcast_fee_sat
 
-                        user_data[user_id]['prepare_response'] = prepare_response
+                        _stash_prepare(user_id, prepare_response)
                         user_data[user_id]['fees'] = {
                             'slow': slow_fee,
                             'medium': medium_fee,
@@ -10489,13 +10576,14 @@ if __name__ == "__main__":
 
     # Start background tasks
     async def start_background_tasks():
-        global bot_username
+        global bot_username, BOT_SELF_ID
         await asyncio.sleep(2)  # Wait for bot to be fully ready
 
         # Fetch bot username for deep links
         try:
             me = await client.get_me()
             bot_username = me.username
+            BOT_SELF_ID = me.id  # self-dispatch guard: exact own-id match
             logging.info(f"Bot username: @{bot_username}")
         except Exception as e:
             logging.error(f"Failed to get bot username: {e}")

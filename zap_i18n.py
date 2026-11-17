@@ -12,8 +12,6 @@ Adding a language: append a dict to TRANSLATIONS with the same keys.
 Missing keys fall back to English, then to the key itself.
 RTL languages (fa, ar, ur, he) are flagged in RTL_LANGS for message layout.
 """
-import json
-import logging
 
 # ===================== Language registry =====================
 LANG_ALIASES = {
@@ -468,7 +466,7 @@ EN = {
     'insufficient_balance': '**Insufficient Balance**',
     'invalid_input_card': '❌ **Invalid Input**\n\nError: {error}\n\nPlease send a valid:\n• Lightning Invoice (lnbc...)\n• Lightning Address (user@domain.com)\n• Telegram Username (@username)\n• Bitcoin Address (bc1...)\n• LNURL\n\nOr cancel:',
     'invoice_caption': '📥 **Your Invoice**\n\n💰 Amount: {amount}\n💬 Memo: {memo}\n\n`{invoice}`',
-    'lnaddr_change': '✏️ **Change Lightning Address**\n\nEnter your desired username:\n(Only lowercase letters, numbers, and underscores)\n\nExample: `my_wallet`\n\n⚠️ Note: Username must be unique!',
+    'lnaddr_change': '✏️ **Change Lightning Address**\n\nEnter your desired username:\n(Only lowercase letters, numbers, and underscores)\n\nExample: `musa_wallet`\n\n⚠️ Note: Username must be unique!',
     'lnaddr_current': '⚡ **Your Lightning Address:**\n`{addr}`\n\n🔗 **LNURL:**\n`{lnurl}`\n\nChange or delete it below.',
     'lnaddr_del_confirm': "⚠️ **Delete Lightning Address?**\n\nThis cannot be undone. Your LN address will be removed and others can't pay you via it anymore.",
     'lnaddr_deleted': '✅ Lightning address deleted.',
@@ -503,6 +501,9 @@ EN = {
     'pay_data_expired': '❌ Payment data expired',
     'pay_failed_detail': '❌ **Payment Failed**\n\n💰 Amount: {amount}\nReason: {reason}\n🆔 ID: `{pid}`',
     'pay_failed_err': '❌ **Payment Failed**\n\n{error}',
+    # 2026-11 stale-prepare incident: the stashed prepare belongs to a
+    # previous send flow (flow token mismatch) — refuse, never send.
+    'pay_flow_changed': '❌ Payment details changed — please confirm again.',
     'pay_in_progress': '⏳ Payment already in progress...',
     'pay_not_found': '❌ **Payment Not Found**\n\nID: `{pid}`\n\nThis payment may have expired.',
     'pay_not_found_id': '❌ **Payment Not Found**\n\nNo payment found with ID:\n`{pid}`\n\nMake sure you entered the correct payment ID.',
@@ -567,12 +568,10 @@ EN = {
     'recovery_card': '🔄 **Wallet Recovery**\n\nEnter your 12-word recovery phrase:\n(Separate words with spaces)\n\n⚠️ **Warning:** Your current wallet will be replaced!',
     'recovery_done': '✅ **Wallet Recovered!**\n\nYour wallet has been restored from the recovery phrase.\nBalance synced successfully.',
     'refresh_done': '✅ Refreshed',
-    'refund_convs_done': '✅ Refund scan done — {n} pending conversion(s) refunded.',
     'refund_failed': '❌ Refund failed: {error}',
     'refund_prompt': '↩️ **Refund Deposit**\n\n🔗 TXID: `{txid}...`\n\nEnter the BTC address to refund to:',
     'refund_sent': '✅ **Refund Sent!**\n\n📋 TX: `{tx}`\n📍 To: `{addr}`',
     'refund_to_prompt': '↩️ **Refund to:**\n`{addr}`\n\nEnter fee rate in **sat/vB**:\nExample: `5`',
-    'refunding_convs': '🔨 Refunding stuck conversions...',
     'refunding_deposit': '⏳ Refunding deposit...',
     'resolving_user': '🔍 **Resolving Username**\n\n👤 `{txt}`\n\n⏳ Please wait...',
     'sats_positive_invalid': '❌ Enter a valid positive number of sats.',
@@ -1110,7 +1109,7 @@ FA = {
     'insufficient_balance': '**موجودی کافی نیست**',
     'invalid_input_card': '❌ **ورودی نامعتبر**\n\nخطا: {error}\n\nلطفاً یک مورد معتبر بفرست:\n• فاکتور لایتنینگ (lnbc...)\n• آدرس لایتنینگ (user@domain.com)\n• یوزرنیم تلگرام (@username)\n• آدرس بیت\u200cکوین (bc1...)\n• LNURL\n\nیا انصراف بده:',
     'invoice_caption': '📥 **فاکتور تو**\n\n💰 مبلغ: {amount}\n💬 ممو: {memo}\n\n`{invoice}`',
-    'lnaddr_change': '✏️ **تغییر آدرس لایتنینگ**\n\nیوزرنیم دلخواهت را وارد کن:\n(فقط حروف کوچک، عدد و آندرلاین)\n\nمثال: `my_wallet`\n\n⚠️ توجه: یوزرنیم باید یکتا باشد!',
+    'lnaddr_change': '✏️ **تغییر آدرس لایتنینگ**\n\nیوزرنیم دلخواهت را وارد کن:\n(فقط حروف کوچک، عدد و آندرلاین)\n\nمثال: `musa_wallet`\n\n⚠️ توجه: یوزرنیم باید یکتا باشد!',
     'lnaddr_current': '⚡ **آدرس لایتنینگ تو:**\n`{addr}`\n\n🔗 **LNURL:**\n`{lnurl}`\n\nتغییرش بده یا حذفش کن.',
     'lnaddr_del_confirm': '⚠️ **آدرس لایتنینگ حذف شود؟**\n\nاین عملیات برگشت\u200cپذیر نیست. آدرست حذف می\u200cشود و دیگر کسی نمی\u200cتواند از طریقش به تو پول بفرستد.',
     'lnaddr_deleted': '✅ آدرس لایتنینگ حذف شد.',
@@ -1145,6 +1144,7 @@ FA = {
     'pay_data_expired': '❌ داده\u200cهای پرداخت منقضی شد',
     'pay_failed_detail': '❌ **پرداخت ناموفق بود**\n\n💰 مبلغ: {amount}\nدلیل: {reason}\n🆔 شناسه: `{pid}`',
     'pay_failed_err': '❌ **پرداخت ناموفق بود**\n\n{error}',
+    'pay_flow_changed': 'اطلاعات ارسال تغییر کرده؛ دوباره تأیید کن',
     'pay_in_progress': '⏳ پرداخت قبلاً در جریان است...',
     'pay_not_found': '❌ **پرداخت پیدا نشد**\n\nشناسه: `{pid}`\n\nممکن است این پرداخت منقضی شده باشد.',
     'pay_not_found_id': '❌ **پرداخت پیدا نشد**\n\nپرداختی با این شناسه پیدا نشد:\n`{pid}`\n\nمطمئن شو شناسه پرداخت را درست وارد کرده\u200cای.',
@@ -1209,14 +1209,11 @@ FA = {
     'recovery_card': '🔄 **بازیابی کیف پول**\n\nعبارت بازیابی ۱۲ کلمه\u200cای را وارد کن:\n(کلمه\u200cها را با فاصله جدا کن)\n\n⚠️ **هشدار:** کیف پول فعلیت جایگزین می\u200cشود!',
     'recovery_done': '✅ **کیف پول بازیابی شد!**\n\nکیف پولت از عبارت بازیابی بازسازی شد.\nموجودی با موفقیت همگام شد.',
     'refresh_done': '✅ بروزرسانی شد',
-    'refund_convs_done': '✅ اسکن بازگشت انجام شد — {n} تبدیل در انتظار برگشت داده شد.',
     'refund_failed': '❌ بازگشت وجه ناموفق بود: {error}',
     'refund_prompt': '↩️ **بازگشت واریز**\n\n🔗 شناسه تراکنش: `{txid}...`\n\nآدرس بیت\u200cکوین برای بازگشت وجه را وارد کن:',
     'refund_sent': '✅ **بازگشت وجه ارسال شد!**\n\n📋 تراکنش: `{tx}`\n📍 به: `{addr}`',
     'refund_to_prompt': '↩️ **بازگشت به:**\n`{addr}`\n\nنرخ کارمزد را به **ساتوشی/vB** وارد کن:\nمثال: `5`',
-    'refunding_convs': '🔨 در حال برگرداندن تبدیل\u200cهای گیرکرده...',
     'refunding_deposit': '⏳ در حال بازگشت واریز...',
-    'resolving_user': '🔍 **در حال تشخیص یوزرنیم**\n\n👤 `{txt}`\n\n⏳ صبر کن...',
     'sats_positive_invalid': '❌ یک عدد مثبت معتبر به ساتوشی وارد کن.',
     'sats_unit': 'ساتوشی',
     'scan_looking_up': '🔍 در حال جستجوی پرداخت...',
@@ -1280,6 +1277,7 @@ FA = {
     'balance_not_yours': '⚠️ این درخواست موجودی مال تو نیست!',
     'exit_prepare_failed': '❌ آماده‌سازی خروج نتونست انجام بشه: {error}',
     'resolve_failed': '❌ نتونستم {dest} رو پیدا کنم: {error}',
+    'resolving_user': '🔍 **در حال تشخیص یوزرنیم**\n\n👤 `{txt}`\n\n⏳ صبر کن...',
     'exit_prepared': '⚠️ **خروج آماده شد** — با دقت بخون:\n',
     'exit_line_to': '🏠 به: `{addr}`',
     'exit_line_leaves': '🐚 برگ‌ها: {leaves}',
