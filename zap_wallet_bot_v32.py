@@ -1304,6 +1304,17 @@ def token_withdraw_claim(user_id, nonce, details=None):
                                (user_id,)).fetchone()
         if blocked:
             return False
+        # F1/F2: an unresolved self-conversion (incl. held) also blocks — a
+        # withdrawal must never race the conversion that funds it
+        conn.execute("""CREATE TABLE IF NOT EXISTS token_conversions (
+            nonce TEXT PRIMARY KEY, user_id INTEGER NOT NULL, kind TEXT NOT NULL,
+            direction TEXT NOT NULL, status TEXT NOT NULL, usdb_base INTEGER NOT NULL,
+            payment_id TEXT NOT NULL, details TEXT NOT NULL, updated REAL NOT NULL)""")
+        converting = conn.execute("SELECT 1 FROM token_conversions WHERE user_id=? "
+                                  "AND status IN ('claimed', 'converting', 'queued', 'held') LIMIT 1",
+                                  (user_id,)).fetchone()
+        if converting:
+            return False
         try:
             conn.execute("INSERT INTO token_withdraw_attempts VALUES (?, ?, 'claimed', ?, '', ?)",
                          (nonce, user_id, json.dumps(details or {}), time_module.time()))
@@ -1335,6 +1346,141 @@ def token_withdraw_finish(user_id, nonce, status, payment_id):
                               (status, str(payment_id or ''), time_module.time(), user_id, nonce, expected))
         if result.rowcount != 1:
             raise RuntimeError('withdrawal claim missing or already settled')
+
+
+# ---------------------------------------------------------------------------
+# Durable claims for Spark self-conversions (USDB <-> sats). Same pattern as
+# token_withdraw_attempts: INSERT-before-send, status machine advanced with
+# UPDATE ... WHERE status=expected + rowcount, one active conversion per user,
+# ambiguous outcomes hold forever (no auto-retry).
+
+def token_conversion_start(user_id, nonce, kind, direction, usdb_base, payment_id=''):
+    """Atomically claim a conversion slot for a user.
+
+    payment_id is the SOURCE USDB deposit payment id — the unique dedupe
+    key, never rewritten (the conversion send's payment id rides in
+    details.send_payment_id) so a replayed deposit event can never
+    re-claim a settled slot.
+
+    Returns 'claimed' | 'queued' | 'blocked' | 'duplicate':
+    - fresh slot → 'claimed'
+    - deposit while another conversion is active/held (or a withdrawal
+      attempt is unresolved) → row parked as 'queued' → 'queued'
+    - top-up under any of those conditions → 'blocked' (nothing written)
+    - unique nonce/payment_id collision → 'duplicate' (already handled)
+    """
+    import sqlite3
+    with sqlite3.connect(DB_PATH, timeout=10) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("""CREATE TABLE IF NOT EXISTS token_conversions (
+            nonce TEXT PRIMARY KEY, user_id INTEGER NOT NULL, kind TEXT NOT NULL,
+            direction TEXT NOT NULL, status TEXT NOT NULL, usdb_base INTEGER NOT NULL,
+            payment_id TEXT NOT NULL, details TEXT NOT NULL, updated REAL NOT NULL)""")
+        conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS token_conversions_pid "
+                     "ON token_conversions(payment_id) WHERE payment_id != ''")
+        conn.execute("""CREATE TABLE IF NOT EXISTS token_withdraw_attempts (
+            nonce TEXT PRIMARY KEY, user_id INTEGER NOT NULL, status TEXT NOT NULL,
+            details TEXT NOT NULL, payment_id TEXT NOT NULL, updated REAL NOT NULL)""")
+        busy = conn.execute(
+            "SELECT 1 FROM token_conversions WHERE user_id=? "
+            "AND status IN ('claimed','converting','held') LIMIT 1", (user_id,)).fetchone()
+        wd_busy = conn.execute(
+            "SELECT 1 FROM token_withdraw_attempts WHERE user_id=? "
+            "AND status NOT IN ('safe_failed','delivered','refunded') LIMIT 1",
+            (user_id,)).fetchone()
+        status = 'queued' if (busy or wd_busy) else 'claimed'
+        if kind != 'deposit' and status != 'claimed':
+            return 'blocked'
+        try:
+            conn.execute("INSERT INTO token_conversions VALUES (?,?,?,?,?,?,?,?,?)",
+                         (nonce, user_id, kind, direction, status, int(usdb_base),
+                          str(payment_id or ''), '{}', time_module.time()))
+        except sqlite3.IntegrityError:
+            return 'duplicate'
+        return status
+
+
+def token_conversion_mark_converting(user_id, nonce, estimate, payment_id=''):
+    """Persist the SDK conversion quote atomically BEFORE sending. The
+    conversion send's payment id (if known yet) lives in details only."""
+    import sqlite3
+    with sqlite3.connect(DB_PATH, timeout=10) as conn:
+        conn.execute('BEGIN IMMEDIATE')
+        row = conn.execute(
+            "SELECT details FROM token_conversions WHERE user_id=? AND nonce=? AND status='claimed'",
+            (user_id, nonce)).fetchone()
+        if not row:
+            raise RuntimeError('conversion claim missing')
+        details = json.loads(row[0] or '{}')
+        details['estimate'] = estimate
+        if payment_id:
+            details['send_payment_id'] = str(payment_id)
+        updated = conn.execute(
+            "UPDATE token_conversions SET status='converting', details=?, updated=? "
+            "WHERE user_id=? AND nonce=? AND status='claimed'",
+            (json.dumps(details), time_module.time(), user_id, nonce))
+        if updated.rowcount != 1:
+            raise RuntimeError('conversion claim missing')
+
+
+def token_conversion_finish(user_id, nonce, status, payment_id=''):
+    """Settle a conversion claim. safe_failed is the only pre-send terminal;
+    every other verdict comes from post-send evidence. The source-deposit
+    payment_id column is immutable — the send pid goes to details."""
+    import sqlite3
+    with sqlite3.connect(DB_PATH, timeout=10) as conn:
+        conn.execute('BEGIN IMMEDIATE')
+        expected = 'claimed' if status == 'safe_failed' else 'converting'
+        row = conn.execute(
+            "SELECT details FROM token_conversions WHERE user_id=? AND nonce=? AND status=?",
+            (user_id, nonce, expected)).fetchone()
+        if not row:
+            raise RuntimeError('conversion claim missing or already settled')
+        details = json.loads(row[0] or '{}')
+        if payment_id:
+            details['send_payment_id'] = str(payment_id)
+        result = conn.execute(
+            "UPDATE token_conversions SET status=?, details=?, updated=? "
+            "WHERE user_id=? AND nonce=? AND status=?",
+            (status, json.dumps(details), time_module.time(), user_id, nonce, expected))
+        if result.rowcount != 1:
+            raise RuntimeError('conversion claim missing or already settled')
+
+
+def token_conversion_next_queued(user_id):
+    """Oldest queued deposit conversion for a user, or None."""
+    import sqlite3
+    with sqlite3.connect(DB_PATH, timeout=10) as conn:
+        return conn.execute(
+            "SELECT nonce, usdb_base FROM token_conversions "
+            "WHERE user_id=? AND status='queued' ORDER BY rowid LIMIT 1",
+            (user_id,)).fetchone()
+
+
+def token_conversion_promote(user_id, nonce):
+    """Move a queued deposit conversion to claimed (atomic; True on success)."""
+    import sqlite3
+    with sqlite3.connect(DB_PATH, timeout=10) as conn:
+        conn.execute('BEGIN IMMEDIATE')
+        row = conn.execute(
+            "UPDATE token_conversions SET status='claimed', updated=? "
+            "WHERE user_id=? AND nonce=? AND status='queued'",
+            (time_module.time(), user_id, nonce))
+        return row.rowcount == 1
+
+
+def token_conversion_active(user_id):
+    """True when the user has an unresolved conversion (claim/hold safety)."""
+    import sqlite3
+    with sqlite3.connect(DB_PATH, timeout=10) as conn:
+        conn.execute("""CREATE TABLE IF NOT EXISTS token_conversions (
+            nonce TEXT PRIMARY KEY, user_id INTEGER NOT NULL, kind TEXT NOT NULL,
+            direction TEXT NOT NULL, status TEXT NOT NULL, usdb_base INTEGER NOT NULL,
+            payment_id TEXT NOT NULL, details TEXT NOT NULL, updated REAL NOT NULL)""")
+        return conn.execute(
+            "SELECT 1 FROM token_conversions WHERE user_id=? "
+            "AND status IN ('claimed','converting','queued','held') LIMIT 1",
+            (user_id,)).fetchone() is not None
 
 
 def token_withdraw_admin(actor):
@@ -1420,6 +1566,67 @@ async def token_withdraw_reconcile(actor, user_id, nonce):
         return 'manual_review'
 
 
+async def token_conversion_reconcile(actor, user_id, nonce):
+    """Owner-only manual reconciliation of a held conversion claim.
+
+    Pure evidence review after the single send: refetch the conversion's
+    payment by id and clear 'held'→'converted' ONLY on PaymentStatus.COMPLETED
+    plus the direction's destination evidence (zt.conversion_review_evidence).
+    Never sends, never mutates balances; the decision is audit-trailed in
+    token_conversions_audit. Anything weaker leaves the claim held
+    ('manual_review')."""
+    if not token_withdraw_admin(actor):
+        raise PermissionError('owner only')
+    import sqlite3
+    import zap_tokens as zt
+    try:
+        with sqlite3.connect(DB_PATH, timeout=10) as conn:
+            row = conn.execute(
+                'SELECT direction, status, details, payment_id FROM token_conversions '
+                'WHERE user_id=? AND nonce=?', (user_id, nonce)).fetchone()
+    except sqlite3.OperationalError:
+        return 'not_found'   # conversions table never created — nothing to review
+    if not row:
+        return 'not_found'
+    direction, status, raw_details, src_pid = row
+    if status in ('converted', 'refunded', 'safe_failed'):
+        return status
+    if status != 'held':
+        return 'in_flight'
+    try:
+        details = json.loads(raw_details or '{}')
+        pid = str(details.get('send_payment_id') or src_pid or '')
+        if not pid:
+            return 'manual_review'
+        sdk = await get_wallet(user_id)
+        try:
+            payment = await _refetch_conversion_payment(sdk, pid)
+        finally:
+            await close_wallet(sdk)
+        if payment is None or getattr(payment, 'status', None) != PaymentStatus.COMPLETED:
+            return 'manual_review'
+        if zt.conversion_review_evidence(payment, direction) != 'delivered':
+            return 'manual_review'
+        with sqlite3.connect(DB_PATH, timeout=10) as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            updated = conn.execute(
+                "UPDATE token_conversions SET status='converted', updated=? "
+                "WHERE user_id=? AND nonce=? AND status='held'",
+                (time_module.time(), user_id, nonce))
+            if not updated.rowcount:
+                return 'changed_retry_review'
+            conn.execute('CREATE TABLE IF NOT EXISTS token_conversions_audit ('
+                         'nonce TEXT NOT NULL, user_id INTEGER NOT NULL, '
+                         'actor INTEGER NOT NULL, outcome TEXT NOT NULL, '
+                         'payment_id TEXT NOT NULL, at REAL NOT NULL)')
+            conn.execute('INSERT INTO token_conversions_audit VALUES (?, ?, ?, ?, ?, ?)',
+                         (nonce, user_id, actor, 'converted', pid, time_module.time()))
+        return 'converted'
+    except Exception:
+        logging.warning('token conversion reconciliation unavailable; hold retained')
+        return 'manual_review'
+
+
 def token_withdraw_notice(user_id, state, ref=''):
     fa = get_user_lang(user_id) == 'fa'
     texts = {
@@ -1450,7 +1657,10 @@ def token_withdraw_notice(user_id, state, ref=''):
 
 async def token_wd_quote_totals(sdk, asset, chain, addr, amount, svc_fee_sats,
                                 dest_details=None):
-    """Quote the USDB debit and fingerprint before confirmation."""
+    """Quote the destination-exact withdrawal: `amount` is EXACTLY what the
+    destination receives; the returned quote's debit ([6]) carries all fees
+    on top of it. Coded failures (e.g. the route cannot quote
+    destination-exact) re-raise so callers render the specific message."""
     try:
         import zap_tokens as zt
         address_details = cross_chain_address_details(dest_details)
@@ -1473,7 +1683,627 @@ async def token_wd_quote_totals(sdk, asset, chain, addr, amount, svc_fee_sats,
         return fee_h, None, quote
     except Exception as quote_err:
         logging.info(f"token_wd_quote: {quote_err}")
+        if zt.is_coded_error(quote_err):
+            raise
         return None, None, None
+
+
+# ---------------------------------------------------------------------------
+# F1: auto-convert incoming USDB (token) deposits to sats — claim-bound,
+# evidence-gated, one conversion in flight per user.
+
+def usdb_receive_amount(payment):
+    """USDB base units when payment is a CONFIRMED USDB token receive, else None."""
+    try:
+        import zap_tokens as zt
+        if (payment.payment_type == PaymentType.RECEIVE
+                and payment.status == PaymentStatus.COMPLETED
+                and isinstance(payment.details, PaymentDetails.TOKEN)
+                and getattr(payment.details, "metadata", None) is not None
+                and payment.details.metadata.identifier == zt.USDB_TOKEN_ID):
+            amt = int(payment.amount or 0)
+            return amt if amt > 0 else None
+    except (AttributeError, TypeError, ValueError):
+        pass
+    return None
+
+
+async def _sats_balance_of(sdk):
+    info = await sdk.get_info(request=GetInfoRequest(ensure_synced=False))
+    return int(getattr(info, "balance_sats", 0) or 0)
+
+
+async def _await_conversion_landing(sdk, direction, bal_before, target_units,
+                                    attempts=30, delay=1.0):
+    """Destination-leg proof: converted funds must be OBSERVED landing
+    (balance growth to the house 0.98 tolerance), not merely sent."""
+    import zap_tokens as zt
+    if not target_units or int(target_units) <= 0 or bal_before is None:
+        return False
+    need = int(int(target_units) * 0.98)
+    for _ in range(attempts):
+        try:
+            if direction == 'usdb_to_sats':
+                cur = await _sats_balance_of(sdk)
+            else:
+                cur = await zt.usdb_raw_balance(sdk)
+            if cur is not None and int(cur) >= int(bal_before) + need:
+                return True
+        except Exception:
+            pass
+        await asyncio.sleep(delay)
+    return False
+
+
+# Bounded destination-leg recheck after the single conversion send: poll the
+# payment by id every CONV_DEST_RECHECK_INTERVAL_SECS for up to
+# CONV_DEST_RECHECK_WINDOW_SECS. Pure evidence gathering — no new sends, no
+# retries of execute_conversion. If the window expires without delivery
+# evidence, the caller settles the claim 'held' exactly as before.
+CONV_DEST_RECHECK_INTERVAL_SECS = 10
+CONV_DEST_RECHECK_WINDOW_SECS = 180
+
+
+async def _refetch_conversion_payment(sdk, payment_id):
+    """Read-only payment refetch by id; None whenever the read fails."""
+    try:
+        resp = await sdk.get_payment(request=GetPaymentRequest(payment_id=payment_id))
+        return getattr(resp, 'payment', None)
+    except Exception:
+        return None
+
+
+async def _recheck_conversion_destination(sdk, payment_id, interval, window):
+    """Re-evaluate conversion_destination_outcome against fresh payment
+    state until it is conclusive ('delivered'/'refunded') or the bounded
+    window expires; returns the freshest outcome seen ('unknown' when no
+    refetch ever succeeded). A crash mid-recheck leaves the claim
+    'converting' — unresolved and blocking, i.e. fail-closed."""
+    import zap_tokens as zt
+    outcome = 'unknown'
+    interval_f = float(interval)
+    attempts = max(1, int(float(window) / interval_f)) if interval_f > 0 else 1
+    for _ in range(attempts):
+        await asyncio.sleep(interval)
+        payment = await _refetch_conversion_payment(sdk, payment_id)
+        if payment is None:
+            continue
+        outcome = zt.conversion_destination_outcome(payment)
+        if outcome in ('delivered', 'refunded'):
+            break
+    return outcome
+
+
+async def _run_token_conversion(sdk, user_id, nonce, direction, usdb_base):
+    """Run ONE claim-bound Spark self-conversion end to end.
+
+    Submit-once, no auto-retry: anything short of AMM-COMPLETED destination
+    evidence PLUS observed balance landing leaves the claim held for review.
+    A non-delivered destination leg first gets one bounded read-only
+    recheck window (evidence gathering only — never a second send) before
+    the claim is held.
+    Returns (verdict, estimate, payment); verdict in
+    'converted' | 'safe_failed' | 'refunded' | 'held'.
+    """
+    import zap_tokens as zt
+    estimate = None
+    try:
+        if direction == 'usdb_to_sats':
+            prep, _addr = await zt.prepare_usdb_to_sats(sdk, usdb_base)
+        else:
+            prep, _addr = await zt.prepare_sats_to_usdb(sdk, usdb_base)
+        # the SDK's own quote — persisted with the claim BEFORE any send
+        estimate = zt.conversion_estimate_of(prep, direction, usdb_base)
+    except Exception as e:
+        logging.info(f"token conversion prepare failed ({direction}): {e}")
+        token_conversion_finish(user_id, nonce, 'safe_failed', '')
+        return 'safe_failed', None, None
+    try:
+        if direction == 'usdb_to_sats':
+            bal_before = await _sats_balance_of(sdk)
+        else:
+            bal_before = await zt.usdb_raw_balance(sdk)
+    except Exception as e:
+        logging.info(f"token conversion pre-balance unreadable: {e}")
+        token_conversion_finish(user_id, nonce, 'safe_failed', '')
+        return 'safe_failed', estimate, None
+    token_conversion_mark_converting(user_id, nonce, estimate)
+    payment = None
+    try:
+        payment = await zt.execute_conversion(sdk, prep)
+    except Exception:
+        logging.error('token conversion submission failed; claim held, no retry')
+        token_conversion_finish(user_id, nonce, 'held', '')
+        return 'held', estimate, None
+    pid = str(getattr(payment, 'id', '') or '')
+    outcome = zt.conversion_destination_outcome(payment)
+    if outcome not in ('delivered', 'refunded') and pid:
+        # The send already happened exactly once; this is pure evidence
+        # gathering — a slow AMM destination leg gets one bounded recheck
+        # window before the claim is held. Any recheck error fails closed.
+        try:
+            outcome = await _recheck_conversion_destination(
+                sdk, pid, CONV_DEST_RECHECK_INTERVAL_SECS,
+                CONV_DEST_RECHECK_WINDOW_SECS)
+        except Exception as e:
+            logging.warning(f"token conversion {nonce} destination recheck error: {e}")
+            outcome = 'unknown'
+    if outcome == 'refunded':
+        token_conversion_finish(user_id, nonce, 'refunded', pid)
+        return 'refunded', estimate, payment
+    if outcome != 'delivered':
+        logging.warning(f"token conversion {nonce} destination leg: {outcome}; held")
+        token_conversion_finish(user_id, nonce, 'held', pid)
+        return 'held', estimate, payment
+    target = estimate['amount_out'] if direction == 'usdb_to_sats' else int(usdb_base)
+    landed = await _await_conversion_landing(sdk, direction, bal_before, target)
+    if not landed:
+        logging.warning(f"token conversion {nonce} funds never observed landing; held")
+        token_conversion_finish(user_id, nonce, 'held', pid)
+        return 'held', estimate, payment
+    token_conversion_finish(user_id, nonce, 'converted', pid)
+    return 'converted', estimate, payment
+
+
+async def _notify_conversion_result(user_id, verdict, usdb_base, estimate, ref=''):
+    """User-facing notice for one settled deposit conversion (sats wording
+    only — internal token names stay in logs/admin alerts)."""
+    sats_out = int((estimate or {}).get('amount_out') or 0)
+    key = {'converted': 'tok_dep_converted', 'refunded': 'tok_dep_refunded',
+           'safe_failed': 'tok_dep_failed'}.get(verdict, 'tok_dep_hold')
+    try:
+        if verdict == 'converted':
+            text = t(user_id, key,
+                     sats=f"{sats_out:,} {t(user_id, 'sats_unit')}")
+            if sats_out > 0:
+                track_volume('in', sats_out)
+        else:
+            text = t(user_id, key) + (f"\n\nRef: `{ref}`" if ref else "")
+        await client.send_message(user_id, text)
+    except Exception as e:
+        logging.error(f"[{user_id}] conversion notice failed: {e}")
+
+
+async def _drain_queued_token_conversions(user_id):
+    """Convert queued USDB deposits sequentially — never parallel sends.
+    Stops at the first non-converted outcome (its claim keeps the verdict)."""
+    while True:
+        row = token_conversion_next_queued(user_id)
+        if not row or not token_conversion_promote(user_id, row[0]):
+            return
+        nonce, usdb_base = row[0], int(row[1])
+        verdict, estimate = 'held', None
+        sdk = None
+        try:
+            sdk = await get_wallet(user_id)
+            verdict, estimate, _pay = await _run_token_conversion(
+                sdk, user_id, nonce, 'usdb_to_sats', usdb_base)
+        except Exception as e:
+            logging.error(f"queued conversion {nonce} failed: {e}")
+        finally:
+            if sdk:
+                await close_wallet(sdk)
+        await _notify_conversion_result(user_id, verdict, usdb_base, estimate, nonce)
+        if verdict != 'converted':
+            await _admin_alert(f'user {user_id} USDB conversion {nonce} '
+                               f'settled as {verdict} — manual review')
+            return
+
+
+async def _auto_convert_token_deposit(user_id, payment):
+    """Confirmed USDB receive → durable claim → USDB->sats conversion with
+    destination-leg evidence; only then notify + count the sats."""
+    try:
+        usdb_base = usdb_receive_amount(payment)
+        if usdb_base is None:
+            return
+        pid = str(getattr(payment, 'id', '') or '')
+        nonce = 'dep-' + secrets.token_hex(12)
+        state = token_conversion_start(user_id, nonce, 'deposit', 'usdb_to_sats',
+                                       usdb_base, pid)
+        if state == 'duplicate':
+            return
+        if state in ('queued', 'blocked'):
+            await client.send_message(user_id, t(user_id, "tok_dep_queued"))
+            await _admin_alert(f'user {user_id} USDB deposit {pid} queued behind '
+                               f'an active/held conversion — will drain sequentially')
+            return
+        verdict, estimate = 'held', None
+        sdk = None
+        try:
+            sdk = await get_wallet(user_id)
+            verdict, estimate, _pay = await _run_token_conversion(
+                sdk, user_id, nonce, 'usdb_to_sats', usdb_base)
+        except Exception as e:
+            logging.error(f"[{user_id}] auto-convert deposit failed: {e}")
+        finally:
+            if sdk:
+                await close_wallet(sdk)
+        await _notify_conversion_result(user_id, verdict, usdb_base, estimate, pid)
+        if verdict == 'converted':
+            await _drain_queued_token_conversions(user_id)
+        elif verdict == 'held':
+            await _admin_alert(f'user {user_id} USDB deposit {pid} conversion HELD — '
+                               f'do not retry; manual reconciliation needed')
+    except Exception as e:
+        logging.error(f"[{user_id}] token deposit auto-convert error: {e}")
+
+
+# ---------------------------------------------------------------------------
+# F2: USDB withdrawals can draw from sats — automatic top-up of the exact
+# shortfall (the fresh destination-exact quote's debit carries all fees ON
+# TOP of the entered amount) through the same claim-bound conversion
+# machinery, then the EXISTING withdrawal pipeline continues.
+# F4: the amount prompt asks in DESTINATION token units and the entered
+# amount is EXACTLY what the address receives (fees quoted on top); the
+# spending capability (existing USDB first, the rest from a quoted
+# sats→USDB top-up, withdrawal fees netted out) is a live estimate line.
+#
+# Both legs share the F2 machinery below; nothing here moves funds.
+
+async def _edit_or_respond(event, text, buttons=None):
+    """tkwd_max edits its screen, the amount step responds — cover both."""
+    try:
+        await event.edit(text, buttons=buttons)
+    except Exception:
+        await event.respond(text, buttons=buttons)
+
+
+async def _token_wd_topup_or_short(event, user_id, sdk, amount, ud):
+    """USDB short for a token withdrawal: offer a sats→USDB top-up.
+
+    Re-quotes the withdrawal fresh (destination-exact: `amount` is exactly
+    what the address receives; the quote's debit carries all fees on top),
+    computes the exact shortfall and either shows the withdrawal proforma
+    (when sats cover the combined debit) or the sats shortage error. Returns
+    True when a screen was shown (the caller stops); False lets the caller's
+    own error path run. Partial USDB sufficiency converts ONLY the
+    shortfall+fees. The screen shows sats + destination token only; the
+    internal token never reaches the user."""
+    import zap_tokens as zt
+    try:
+        asset = ud.get("tk_asset", "USDT")
+        chain = ud.get("tk_chain", "")
+        addr = ud.get("tk_address", "")
+        q_fee, _q_total, quote = await token_wd_quote_totals(
+            sdk, asset, chain, addr, amount, None, ud.get("tk_dest_details"))
+        if q_fee is None or quote is None:
+            return False
+        raw_usdb = await zt.usdb_raw_balance(sdk)
+        need_base = int(quote[6]) - int(raw_usdb)
+        if need_base <= 0:
+            return False
+        # whole sats cost of this withdrawal: conversion input (its fee
+        # inside) + the withdrawal's source transfer fee. One COMBINED
+        # number on screen; the split stays in the log only.
+        transfer_fee_sats = int(quote[10])
+        est = None
+        try:
+            prep, _addr = await zt.prepare_sats_to_usdb(sdk, need_base)
+            est = zt.conversion_estimate_of(prep, 'sats_to_usdb', need_base)
+        except Exception as conv_e:
+            logging.info(f"top-up conversion quote failed: {conv_e}")
+        sats_bal = await _sats_balance_of(sdk)
+        if est is not None and sats_bal >= est['amount_in'] + transfer_fee_sats:
+            # owner order 2026-11-20: no separate top-up confirm — the
+            # standard withdrawal confirm screen plus the auto-convert
+            # line; the top-up itself runs inside the tkwd_go pipeline.
+            ud['tk_quote'] = quote
+            ud['tk_confirm_nonce'] = secrets.token_hex(12)
+            user_steps[user_id] = 'token_wd_confirm'
+            logging.info(
+                f"wd proforma user {user_id}: auto top-up {need_base} USDB "
+                f"base units (conversion in {est['amount_in']} incl fee "
+                f"{est['fee']} + transfer fee {transfer_fee_sats}) -> "
+                f"exactly {amount} {asset} (target {quote[8]})")
+            await _edit_or_respond(
+                event,
+                t(user_id, "token_wd_confirm",
+                  asset=asset, amount=amount, address=addr,
+                  chain=(chain or '').upper(), fee="—",
+                  svc_fee="0", svc_sats="0",
+                  network_fee=q_fee,
+                  usd=f"${float(amount):,.2f}",
+                  net=amount, sats="—")
+                + "\n" + t(user_id, "token_wd_auto_topup",
+                           sats=f"{int(est['amount_in']):,}",
+                           usdb=_fmt_wd_est(zt.from_base_units(need_base, 6))),
+                buttons=[[Button.inline(t(user_id, "btn_confirm_wd"),
+                                       f"tkwd_go:{ud['tk_confirm_nonce']}".encode())],
+                         [Button.inline(t(user_id, "btn_cancel"), b"back_to_menu")]])
+            return True
+        # sats cannot cover the combined debit (or no conversion quote): the
+        # «بیشتر از موجودیه» error in the sats reality — the sats balance,
+        # what this withdrawal needs, and the max estimate again (the line
+        # stays without the number when the quote fails)
+        max_tail = ""
+        try:
+            max_base = await _token_wd_max_estimate(
+                sdk, asset, chain, addr, ud.get("tk_dest_details"))
+            if max_base:
+                max_tail = "\n" + t(
+                    user_id, "token_wd_max_est",
+                    amount=_fmt_wd_est(zt.from_base_units(int(max_base), 6)),
+                    asset=asset)
+            else:
+                max_tail = "\n" + t(user_id, "token_wd_max_est_none",
+                                    asset=asset)
+        except Exception as max_e:
+            logging.info(f"wd short max estimate skipped: {max_e}")
+            max_tail = "\n" + t(user_id, "token_wd_max_est_none", asset=asset)
+        await _edit_or_respond(
+            event,
+            t(user_id, "token_wd_short_both",
+              sats=f"{sats_bal:,} {t(user_id, 'sats_unit')}",
+              need_sats=(f"{est['amount_in'] + transfer_fee_sats:,} "
+                         f"{t(user_id, 'sats_unit')}"
+                         if est is not None else "—")) + max_tail,
+            buttons=_row_cancel_to_menu(user_id))
+        return True
+    except Exception as e:
+        logging.error(f"top-up flow failed: {e}")
+        await _edit_or_respond(event, t(user_id, "err_generic",
+                                        error=zt.user_err_text(user_id, e)),
+                               buttons=_row_cancel_to_menu(user_id))
+        return True
+
+
+async def _maybe_auto_topup_usdb(event, user_id, sdk, quote):
+    """Auto sats→USDB top-up leg for a CONFIRMED USDB-funded withdrawal
+    (owner order 2026-11-20): computes the shortfall of the stored quote's
+    USDB debit against the wallet and, when short, runs the claim-bound
+    conversion machinery — same helpers, same single-submit + fail-closed
+    holds — without a separate user confirmation (the confirm screen the
+    user pressed already carried the auto-convert line). Returns True when
+    the withdrawal pipeline may proceed with its own quote re-verification;
+    False (with the operator notice already sent) when it must not."""
+    import zap_tokens as zt
+    menu_btn = _row_back_menu(user_id)
+    try:
+        debit = int(quote[6]) if quote else 0
+        raw_usdb = int(await zt.usdb_raw_balance(sdk))
+        need_base = debit - raw_usdb
+        if need_base <= 0:
+            return True
+        nonce = 'top-' + secrets.token_hex(12)
+        started = token_conversion_start(user_id, nonce, 'topup',
+                                         'sats_to_usdb', need_base, '')
+        if started != 'claimed':
+            logging.info(f"auto top-up blocked for user {user_id} (state {started})")
+            try:
+                await client.send_message(user_id, token_withdraw_notice(user_id, 'blocked'), buttons=menu_btn)
+            except Exception:
+                pass
+            return False
+        try:
+            await event.edit(t(user_id, "token_wd_topup_running"))
+        except Exception:
+            pass
+        verdict, _est = 'held', None
+        try:
+            verdict, _est, _pay = await _run_token_conversion(sdk, user_id, nonce, 'sats_to_usdb', need_base)
+        except Exception as e:
+            logging.error(f"auto top-up conversion failed: {e}")
+        if verdict != 'converted':
+            logging.info(f"auto top-up settled as {verdict} for user {user_id}")
+            if verdict == 'held':
+                try:
+                    await _admin_alert(f'user {user_id} withdrawal top-up HELD — do not retry; manual reconciliation needed')
+                except Exception:
+                    pass
+            notice = token_withdraw_notice(user_id, 'failed' if verdict in ('safe_failed', 'refunded') else 'unknown', nonce)
+            try:
+                await client.send_message(user_id, notice, buttons=menu_btn)
+            except Exception:
+                pass
+            return False
+        raw_now = int(await zt.usdb_raw_balance(sdk))
+        if debit > raw_now:
+            try:
+                await client.send_message(user_id, t(user_id, "token_amount_high"), buttons=menu_btn)
+            except Exception:
+                pass
+            return False
+        return True
+    except Exception as e:
+        logging.error(f"auto top-up leg failed: {e}")
+        try:
+            await client.send_message(user_id, token_withdraw_notice(user_id, 'failed'), buttons=menu_btn)
+        except Exception:
+            pass
+        return False
+
+
+def _fmt_wd_est(x):
+    """Estimate display: thousands separators, exactly 2 decimals
+    (31.4 → '31.40', 1234.0 → '1,234.00', 0.5 → '0.50')."""
+    return f"{x:,.2f}"
+
+
+async def _token_wd_max_estimate(sdk, asset, chain, addr, dest_details=None):
+    """Max destination-token base units deliverable EXACTLY right now (F4).
+
+    Fees-on-top arithmetic throughout: quotes are destination-exact, so a
+    quote of X costs quote[6] ≥ X in USDB. Existing USDB is spent first,
+    the rest is a quoted sats→USDB top-up (probe the AMM once, scale to
+    the sats budget, verify with a second exact-output quote — slippage
+    trims, never inflates); the withdrawal's sats transfer fee is reserved
+    OUT of that budget before scaling, and the printed cap is re-quoted
+    once so it is a delivery a confirm quote can actually afford. Estimate
+    only — the confirm screen still quotes fresh. Returns int base units;
+    None = not estimable, 0 = nothing withdrawable."""
+    import zap_tokens as zt
+    try:
+        raw_usdb = int(await zt.usdb_raw_balance(sdk))
+        sats_bal = await _sats_balance_of(sdk)
+    except Exception as e:
+        logging.info(f"wd max estimate balances failed: {e}")
+        return None
+
+    async def _usdb_from(sats_budget, probe):
+        """USDB base units a sats_budget buys (scale + verify, trims only)."""
+        target = int(sats_budget * probe['amount_out'] // probe['amount_in'])
+        if target <= 0:
+            return 0
+        try:
+            v_prep, _va = await zt.prepare_sats_to_usdb(sdk, target)
+            v = zt.conversion_estimate_of(v_prep, 'sats_to_usdb', target)
+            return (int(v['amount_out']) if v['amount_in'] <= sats_budget
+                    else int(target * sats_budget // v['amount_in']))
+        except Exception:
+            return target
+
+    probe = None
+    if sats_bal > 0:
+        try:
+            probe_prep, _pa = await zt.prepare_sats_to_usdb(sdk, 1_000_000)
+            probe = zt.conversion_estimate_of(probe_prep, 'sats_to_usdb', 1_000_000)
+        except Exception as e:
+            logging.info(f"wd max estimate sats leg failed: {e}")
+    usdb_from_sats = await _usdb_from(sats_bal, probe) if probe else 0
+    avail_base = raw_usdb + usdb_from_sats
+    if avail_base <= 0:
+        return 0
+    try:
+        q_fee, _qt, quote = await token_wd_quote_totals(
+            sdk, asset, chain, addr, zt.format_base_units(avail_base, 6),
+            None, dest_details)
+    except Exception as e:
+        logging.info(f"wd max estimate withdrawal quote failed: {e}")
+        return None
+    if q_fee is None or quote is None:
+        return None
+    # fees sit ON TOP of the delivery: net the provider-fee overage out of
+    # the cap, and reserve the sats transfer fee out of the conversion budget
+    max_base = avail_base - max(int(quote[6]) - avail_base, 0)
+    transfer_fee_sats = int(quote[10] or 0)
+    if probe and transfer_fee_sats and sats_bal > 0:
+        re_usdb = await _usdb_from(max(sats_bal - transfer_fee_sats, 0), probe)
+        avail_base = raw_usdb + re_usdb
+        max_base = min(max_base, avail_base)
+    if max_base <= 0:
+        return 0
+    try:
+        q2_fee, _qt2, quote2 = await token_wd_quote_totals(
+            sdk, asset, chain, addr, zt.format_base_units(max_base, 6),
+            None, dest_details)
+        if q2_fee is not None and quote2 is not None and int(quote2[6]) > avail_base:
+            max_base = max(max_base - (int(quote2[6]) - avail_base), 0)
+    except Exception:
+        pass
+    return max_base
+
+
+# ---------------------------------------------------------------------------
+# Convert section (owner order 2026-11-20): sats <-> USDB self-conversion
+# wizard below the main menu's send/receive row. Quotes come ONLY from the
+# SDK prepare (conversion_estimate_of) — amounts are never invented — and
+# execution rides the same claim-bound machinery as deposits/top-ups
+# (kind 'swap'), one send, no auto-retry, fail-closed holds.
+
+async def _cnv_usdb_target_for_sats(sdk, sats_budget):
+    """Exact-output USDB target a sats budget buys on the AMM: probe the
+    AMM once, scale to the budget, then verify with an exact-output quote
+    (slippage trims, never inflates). Read-only; returns the verified
+    conversion_estimate_of dict, or None when no honest quote exists."""
+    import zap_tokens as zt
+    budget = int(sats_budget)
+    if budget <= 0:
+        return None
+    try:
+        probe_prep, _pa = await zt.prepare_sats_to_usdb(sdk, 1_000_000)
+        probe = zt.conversion_estimate_of(probe_prep, 'sats_to_usdb', 1_000_000)
+    except Exception as e:
+        logging.info(f"convert probe quote failed: {e}")
+        return None
+    target = int(budget * probe['amount_out'] // probe['amount_in'])
+    if target <= 0:
+        return None
+    try:
+        for _ in range(2):  # verify; rescale once if slippage overshoots
+            v_prep, _va = await zt.prepare_sats_to_usdb(sdk, target)
+            v = zt.conversion_estimate_of(v_prep, 'sats_to_usdb', target)
+            if v['amount_in'] <= budget:
+                return v
+            trimmed = int(target * budget // v['amount_in'])
+            if trimmed <= 0 or trimmed >= target:
+                return None
+            target = trimmed
+    except Exception as e:
+        logging.info(f"convert verify quote failed: {e}")
+    return None
+
+
+async def _cnv_show_proforma(event, user_id, sdk, direction, amount_text):
+    """Parse the typed SOURCE-units amount (sats for sats→USDB, USDB
+    dollars for USDB→sats), quote it via the SDK prepare, check balances,
+    and render the confirm proforma with a cnv_go button. Validation
+    mirrors the withdrawal amount steps. Returns True when the proforma is
+    up; False after rendering an error screen (nothing claimed)."""
+    import zap_tokens as zt
+    from decimal import Decimal
+    ud = user_data.setdefault(user_id, {})
+    human = zt.parse_human_amount(amount_text)
+    if human is None or human <= 0:
+        await _edit_or_respond(event, t(user_id, "cnv_amount_bad"))
+        return False
+    try:
+        if direction == 'sats_to_usdb':
+            sats = int(human)
+            if sats != human:
+                await _edit_or_respond(event, t(user_id, "cnv_amount_bad"))
+                return False
+            sats_bal = await _sats_balance_of(sdk)
+            if sats > sats_bal:
+                await _edit_or_respond(event, t(user_id, "cnv_short",
+                    balance=f"{sats_bal:,} {t(user_id, 'sats_unit')}"))
+                return False
+            est = await _cnv_usdb_target_for_sats(sdk, sats)
+            if est is None:
+                await _edit_or_respond(event, t(user_id, "err_generic",
+                    error=zt.user_err_text(
+                        user_id, ValueError('missing conversion estimate'))))
+                return False
+            src = f"{int(est['amount_in']):,}"
+            dst = _fmt_wd_est(zt.from_base_units(int(est['amount_out']), 6))
+            fee = f"{int(est['fee']):,}"
+            key = "cnv_proforma_s2u"
+        else:
+            if (Decimal(str(human)) * 1_000_000) % 1 != 0:
+                await _edit_or_respond(event, t(user_id, "cnv_amount_bad"))
+                return False
+            usdb_base = zt.to_base_units(human, 6)
+            raw_usdb = await zt.usdb_raw_balance(sdk)
+            if usdb_base > int(raw_usdb):
+                await _edit_or_respond(event, t(user_id, "cnv_short",
+                    balance=_fmt_wd_est(zt.from_base_units(int(raw_usdb), 6))
+                           + ' USDB'))
+                return False
+            prep, _addr = await zt.prepare_usdb_to_sats(sdk, usdb_base)
+            est = zt.conversion_estimate_of(prep, 'usdb_to_sats', usdb_base)
+            src = _fmt_wd_est(zt.from_base_units(int(usdb_base), 6))
+            dst = f"{int(est['amount_out']):,}"
+            fee = zt.format_base_units(int(est['fee']), 6)
+            key = "cnv_proforma_u2s"
+    except ValueError:
+        await _edit_or_respond(event, t(user_id, "cnv_amount_bad"))
+        return False
+    except Exception as e:
+        logging.info(f"convert quote failed: {e}")
+        await _edit_or_respond(event, t(user_id, "err_generic",
+                                       error=zt.user_err_text(user_id, e)))
+        return False
+    ud['cnv_direction'] = direction
+    ud['cnv_estimate'] = est
+    ud['cnv_nonce'] = secrets.token_hex(12)
+    user_steps[user_id] = 'cnv_confirm'
+    await _edit_or_respond(
+        event,
+        t(user_id, key, src=src, dst=dst, fee=fee),
+        buttons=[[Button.inline(t(user_id, "btn_confirm_wd"),
+                                f"cnv_go:{ud['cnv_nonce']}".encode())],
+                 [Button.inline(t(user_id, "btn_cancel"), b"convert")]])
+    return True
 
 
 async def get_usd_rate():
@@ -2435,9 +3265,15 @@ class UserEventListener(EventListener):
                             notified_payments[payment_id] = datetime.now()
                             _save_notified_payments(db)
 
+                    # F1: USDB token receives go to the auto-convert path
+                    # (claim + destination evidence) instead of the sats
+                    # notification; anything else notifies as before
+                    target_coro = (self._handle_token_deposit(payment)
+                                   if usdb_receive_amount(payment) is not None
+                                   else self._notify_payment_received(payment))
                     # Schedule notification on main event loop
                     asyncio.run_coroutine_threadsafe(
-                        self._notify_payment_received(payment),
+                        target_coro,
                         main_event_loop
                     )
             elif isinstance(event, SdkEvent.SYNCED):
@@ -2456,6 +3292,10 @@ class UserEventListener(EventListener):
                 t(self.user_id, "dep_detected_notify"))
         except Exception as e:
             logging.error(f"[{self.user_id}] unclaimed-deposit notify failed: {e}")
+
+    async def _handle_token_deposit(self, payment):
+        """Confirmed USDB receive — auto-convert to sats (F1)."""
+        await _auto_convert_token_deposit(self.user_id, payment)
 
     async def _notify_payment_received(self, payment):
         """Send payment notification to user - runs on Telethon's event loop"""
@@ -2800,6 +3640,26 @@ async def get_balance(user_id: int) -> str:
     """str-returning wrapper kept for the existing call sites (bytes: str
     of the sats int, "0" on error)."""
     return str(await get_balance_raw(user_id))
+
+
+async def get_usdb_dollar_balance(user_id: int):
+    """USDB dollar balance for display ('x.xx'), or None when unreadable.
+
+    Owner order 2026-11-20: the dollar balance is user-facing. Read via the
+    existing token helper under the read-only hang guard; any failure omits
+    the line — it never blocks the menu."""
+    sdk = None
+    try:
+        import zap_tokens as zt
+        sdk = await get_wallet(user_id)
+        raw = await sdk_read(zt.usdb_raw_balance(sdk), f'usdb_balance({user_id})')
+        return _fmt_wd_est(zt.from_base_units(int(raw), 6))
+    except Exception as e:
+        logging.info(f"usdb balance line omitted for {user_id}: {e}")
+        return None
+    finally:
+        if sdk:
+            await close_wallet(sdk)
 
 
 async def init(user_id):
@@ -3381,6 +4241,9 @@ def get_main_buttons(user_id=None):
         user_id = 0
     rows = [
         [Button.inline(t(user_id, "btn_send"), b"send"), Button.inline(t(user_id, "btn_receive"), b"receive")],
+        # owner order 2026-11-20: convert section sits directly below the
+        # deposit/withdraw (send/receive) row
+        [Button.inline(t(user_id, "btn_convert"), b"convert")],
         [Button.inline(t(user_id, "btn_history"), b"history"), Button.inline(t(user_id, "btn_refresh"), b"refresh")],
         [Button.inline(t(user_id, "btn_settings"), b"settings"), Button.inline(t(user_id, "btn_tools"), b"more_tools")],
     ]
@@ -3404,6 +4267,17 @@ async def show_main_menu(event, edit=False, loading_msg=None):
 
     balance = await get_balance(user_id)
     balance_display = await format_balance_with_fiat(balance, user_id)
+    # Owner order 2026-11-20 (home card only): the fiat approximation sits
+    # on its own line under the sats figure — the send/receive screens keep
+    # the shared single-line form.
+    balance_display = balance_display.replace(' (', '\n(', 1)
+
+    # Owner order 2026-11-20: the USDB dollar balance line sits right under
+    # the sats balance; an unreadable read omits the line (never blocks).
+    usdb_line = ""
+    usdb_amount = await get_usdb_dollar_balance(user_id)
+    if usdb_amount is not None:
+        usdb_line = t(user_id, 'usdb_balance_line', amount=usdb_amount)
 
     # Get fiat rate for display using user's preferred currency
     fiat_code = get_user_fiat(user_id)
@@ -3421,13 +4295,17 @@ async def show_main_menu(event, edit=False, loading_msg=None):
             rate_info = t(user_id, "rate_line_unit",
                           emoji=fiat_emoji, value=int(sats_per_unit), code=fiat_code)
 
-    message = f"""{t(user_id, 'app_title')}
-
-{t(user_id, 'balance_line', amount=balance_display)}
-{rate_info.strip()}
-
-{t(user_id, 'backup_seed_hint')}
-"""
+    # Owner order 2026-11-20: breathing room — each card block (title, sats
+    # balance, USDB balance, rate, backup hint) is separated by a blank
+    # line. Omitted blocks (unreadable USDB read, missing fiat rate) drop
+    # out here so they never leave a stray gap; the backup hint stays last.
+    message = "\n\n".join(block for block in (
+        t(user_id, 'app_title'),
+        t(user_id, 'balance_line', amount=balance_display),
+        usdb_line,
+        rate_info,
+        t(user_id, 'backup_seed_hint'),
+    ) if block.strip()) + "\n"
 
     buttons = get_main_buttons(user_id)
 
@@ -3522,6 +4400,20 @@ async def show_transaction_history(event, user_id, page=0):
                 if tok_base:
                     tok_human = int(tok_base) / 1_000_000  # USDT/USDC: 6 decimals
                     token_amount_str = f"{tok_human:g} USDT"
+            if not token_amount_str and isinstance(details, PaymentDetails.TOKEN):
+                # In-wallet token payment (e.g. a sats→USDB self-conversion):
+                # `amount` is TOKEN base units — render the token's own
+                # amount+ticker, never base units labeled sats and never a
+                # bogus sats→USD conversion of them. No real fiat value for
+                # the token is known here, so the (~$...) line is omitted.
+                md = getattr(details, "metadata", None)
+                ticker = str(getattr(md, "ticker", "") or "").upper()
+                decimals = int(getattr(md, "decimals", 0) or 0)
+                tok_base = int(getattr(payment, "amount", 0) or 0)
+                if ticker and decimals > 0 and tok_base > 0:
+                    import zap_tokens as zt
+                    token_amount_str = f"{zt.format_base_units(tok_base, decimals)} {ticker}"
+                    is_token_payment = True
 
             if is_token_payment and token_amount_str:
                 if is_incoming:
@@ -3954,30 +4846,42 @@ async def callback_handler(event):
                 import zap_tokens as zt
                 ud_asset = data.split(":", 1)[1]
                 sdk = await get_wallet(user_id)
-                raw_usdb = await zt.usdb_raw_balance(sdk)
-                bal_usdb = zt.format_base_units(raw_usdb, 6)
-                if raw_usdb <= 0:
-                    await event.edit(t(user_id, "token_amount_bad"),
-                                     buttons=_row_cancel_to_menu(user_id))
-                    return
                 ud = user_data.get(user_id) or {}
                 addr = ud.get("tk_address", "")
                 if user_steps.get(user_id) != 'token_wd_amount' or ud_asset != ud.get('tk_asset'):
                     await event.edit(token_withdraw_notice(user_id, 'failed'))
                     return
-                ud["tk_amount"] = bal_usdb
-                ud["tk_net_amount"] = bal_usdb
-                ud["tk_amount_base"] = zt.to_base_units(bal_usdb, 6)
+                # F4: MAX is the combined estimate — existing USDB balance
+                # plus a quoted sats→USDB top-up, fees netted out
+                max_base = await _token_wd_max_estimate(
+                    sdk, ud_asset, (ud.get("tk_chain", "") or ""), addr,
+                    ud.get("tk_dest_details"))
+                if max_base is None:
+                    await event.edit(token_withdraw_notice(user_id, 'failed'),
+                                     buttons=_row_cancel_to_menu(user_id))
+                    return
+                if max_base <= 0:
+                    await event.edit(t(user_id, "token_amount_bad"),
+                                     buttons=_row_cancel_to_menu(user_id))
+                    return
+                bal_max = zt.format_base_units(int(max_base), 6)
+                ud["tk_amount"] = bal_max
+                ud["tk_net_amount"] = bal_max
+                ud["tk_amount_base"] = int(max_base)
+                ud.pop('tk_usd_input', None)   # MAX is unit semantics, exact
                 fee_sats = None
                 q_fee, q_total, quote = await token_wd_quote_totals(
-                    sdk, ud_asset, (ud.get("tk_chain", "") or ""), addr, bal_usdb, fee_sats,
+                    sdk, ud_asset, (ud.get("tk_chain", "") or ""), addr, bal_max, fee_sats,
                     ud.get("tk_dest_details"))
                 if q_fee is None:
                     await event.edit(token_withdraw_notice(user_id, 'failed'),
                                      buttons=_row_cancel_to_menu(user_id))
                     return
                 if quote[6] > await zt.usdb_raw_balance(sdk):
-                    await event.edit(t(user_id, "token_amount_high", balance=zt.format_base_units(await zt.usdb_raw_balance(sdk), 6)))
+                    # F2: fees push MAX over the USDB balance — sats top-up
+                    if await _token_wd_topup_or_short(event, user_id, sdk, bal_max, ud):
+                        return
+                    await event.edit(t(user_id, "token_amount_high"))
                     return
                 total_note = ""
                 ud["tk_quote"] = quote
@@ -3985,18 +4889,209 @@ async def callback_handler(event):
                 user_steps[user_id] = "token_wd_confirm"
                 await event.edit(
                     t(user_id, "token_wd_confirm",
-                      asset=ud_asset, amount=zt.format_base_units(quote[8], quote[0][5]), address=addr,
+                      asset=ud_asset, amount=bal_max, address=addr,
                       chain=(ud.get("tk_chain", "") or "").upper(), fee="—",
                       svc_fee="0",
-                      svc_sats="0", input_amount=zt.format_base_units(quote[6], 6),
-                      network_fee=q_fee, transfer_fee=str(quote[10]),
-                      net=bal_usdb, sats="—") + total_note,
+                      svc_sats="0",
+                      network_fee=q_fee,
+                      usd=f"${float(bal_max):,.2f}",
+                      net=bal_max, sats="—") + total_note,
                     buttons=[[Button.inline(t(user_id, "btn_confirm_wd"), f"tkwd_go:{ud['tk_confirm_nonce']}".encode())],
                              [Button.inline(t(user_id, "btn_cancel"), b"back_to_menu")]])
             except Exception as e:
                 logging.error(f"tkwd_max: {e}")
                 await event.edit(t(user_id, "err_generic", error=zt.user_err_text(user_id, e)),
                                  buttons=[[Button.inline(t(user_id, "btn_cancel"), b"token_withdraw")]])
+            return
+
+        # ---- convert section (owner order 2026-11-20): sats <-> USDB ----
+        if data == "convert":
+            await event.answer()
+            sdk = None
+            try:
+                import zap_tokens as zt
+                sdk = await get_wallet(user_id)
+                sats_bal = await _sats_balance_of(sdk)
+                usdb_raw = await zt.usdb_raw_balance(sdk)
+                # fresh wizard entry: drop any stale convert state
+                user_steps.pop(user_id, None)
+                ud = user_data.setdefault(user_id, {})
+                ud.pop("cnv_direction", None)
+                ud.pop("cnv_estimate", None)
+                ud.pop("cnv_nonce", None)
+                await event.edit(
+                    t(user_id, "cnv_title",
+                      sats_line=t(user_id, "balance_line", amount=f"{sats_bal:,}"),
+                      usdb_line=t(user_id, "usdb_balance_line",
+                                  amount=_fmt_wd_est(zt.from_base_units(int(usdb_raw), 6)))),
+                    buttons=[[Button.inline(t(user_id, "btn_cnv_s2u"), b"cnvs2u")],
+                             [Button.inline(t(user_id, "btn_cnv_u2s"), b"cnvu2s")],
+                             [Button.inline(t(user_id, "btn_cancel"), b"back_to_menu")]])
+            except Exception as e:
+                logging.error(f"convert: {e}")
+                await event.edit(t(user_id, "err_generic", error=zt.user_err_text(user_id, e)),
+                                 buttons=[[Button.inline(t(user_id, "btn_cancel"), b"back_to_menu")]])
+            finally:
+                if sdk:
+                    await close_wallet(sdk)
+            return
+
+        if data == "cnvs2u" or data == "cnvu2s":
+            await event.answer()
+            direction = 'sats_to_usdb' if data == "cnvs2u" else 'usdb_to_sats'
+            sdk = None
+            try:
+                import zap_tokens as zt
+                sdk = await get_wallet(user_id)
+                ud = user_data.setdefault(user_id, {})
+                ud["cnv_direction"] = direction
+                user_steps[user_id] = "cnv_amount"
+                if direction == 'sats_to_usdb':
+                    sats_bal = await _sats_balance_of(sdk)
+                    prompt = t(user_id, "cnv_amount_s2u", sats=f"{sats_bal:,}")
+                else:
+                    usdb_raw = await zt.usdb_raw_balance(sdk)
+                    prompt = t(user_id, "cnv_amount_u2s",
+                               usdb=_fmt_wd_est(zt.from_base_units(int(usdb_raw), 6)))
+                await event.edit(prompt,
+                                 buttons=[[Button.inline(t(user_id, "btn_cnv_max"), b"cnvmax")],
+                                          [Button.inline(t(user_id, "btn_cancel"), b"convert")]])
+            except Exception as e:
+                logging.error(f"cnv direction: {e}")
+                await event.edit(t(user_id, "err_generic", error=zt.user_err_text(user_id, e)),
+                                 buttons=[[Button.inline(t(user_id, "btn_cancel"), b"back_to_menu")]])
+            finally:
+                if sdk:
+                    await close_wallet(sdk)
+            return
+
+        if data == "cnvmax":
+            await event.answer()
+            ud = user_data.get(user_id) or {}
+            direction = ud.get("cnv_direction")
+            if user_steps.get(user_id) != "cnv_amount" or direction not in (
+                    'sats_to_usdb', 'usdb_to_sats'):
+                await event.edit(token_withdraw_notice(user_id, 'failed'))
+                return
+            sdk = None
+            try:
+                import zap_tokens as zt
+                sdk = await get_wallet(user_id)
+                # «حداکثر»: the full source balance; fees are verified
+                # inside the exact-output quote, never guessed
+                if direction == 'sats_to_usdb':
+                    sats_bal = await _sats_balance_of(sdk)
+                    await _cnv_show_proforma(event, user_id, sdk, direction,
+                                             str(sats_bal))
+                else:
+                    usdb_raw = int(await zt.usdb_raw_balance(sdk))
+                    await _cnv_show_proforma(event, user_id, sdk, direction,
+                                             zt.format_base_units(usdb_raw, 6))
+            except Exception as e:
+                logging.error(f"cnvmax: {e}")
+                await event.edit(t(user_id, "err_generic", error=zt.user_err_text(user_id, e)),
+                                 buttons=[[Button.inline(t(user_id, "btn_cancel"), b"convert")]])
+            finally:
+                if sdk:
+                    await close_wallet(sdk)
+            return
+
+        if data == "cnv_go" or data.startswith("cnv_go:"):
+            nonce = data.partition(':')[2]
+            ud = user_data.get(user_id) or {}
+            if (not nonce or user_steps.get(user_id) != "cnv_confirm"
+                    or nonce != ud.get("cnv_nonce")):
+                await event.answer(t(user_id, "session_expired"), alert=True)
+                return
+            if not getattr(event, 'is_private', False):
+                await event.answer(t(user_id, 'token_wd_private_only'), alert=True)
+                return
+            direction = ud.get("cnv_direction")
+            est = ud.get("cnv_estimate") or {}
+            usdb_base = int(est.get('usdb_base') or 0)
+            if direction not in ('sats_to_usdb', 'usdb_to_sats') or usdb_base <= 0:
+                await event.answer(t(user_id, "session_expired"), alert=True)
+                return
+            claim_nonce = 'swap-' + nonce
+            started = token_conversion_start(user_id, claim_nonce, 'swap',
+                                             direction, usdb_base, '')
+            if started != 'claimed':
+                await event.answer()
+                await event.respond(t(user_id, "tok_swap_blocked"),
+                                    buttons=[[Button.inline(t(user_id, "btn_cancel"), b"back_to_menu")]])
+                return
+            user_steps[user_id] = "cnv_run"
+            menu_btn = [[Button.inline(t(user_id, "btn_back_menu"), b"back_to_menu")]]
+            await event.answer()
+            try:
+                await event.edit(t(user_id, "cnv_running"))
+            except Exception:
+                pass
+            verdict, run_est = 'held', None
+            sdk = None
+            try:
+                import zap_tokens as zt
+                sdk = await get_wallet(user_id)
+                # fail-closed re-check: the source balance must still cover
+                # the quote the user confirmed
+                if direction == 'sats_to_usdb':
+                    sats_bal = await _sats_balance_of(sdk)
+                    if sats_bal < int(est.get('amount_in') or 0):
+                        token_conversion_finish(user_id, claim_nonce, 'safe_failed', '')
+                        await _edit_or_respond(event, t(user_id, "cnv_short",
+                            balance=f"{sats_bal:,} {t(user_id, 'sats_unit')}"))
+                        return
+                else:
+                    raw_usdb = int(await zt.usdb_raw_balance(sdk))
+                    if raw_usdb < usdb_base:
+                        token_conversion_finish(user_id, claim_nonce, 'safe_failed', '')
+                        await _edit_or_respond(event, t(user_id, "cnv_short",
+                            balance=_fmt_wd_est(raw_usdb / 1_000_000) + ' USDB'))
+                        return
+                verdict, run_est, _pay = await _run_token_conversion(
+                    sdk, user_id, claim_nonce, direction, usdb_base)
+            except Exception as e:
+                logging.error(f"convert execution failed: {e}")
+            finally:
+                if sdk:
+                    await close_wallet(sdk)
+                ud.pop("cnv_direction", None)
+                ud.pop("cnv_estimate", None)
+                ud.pop("cnv_nonce", None)
+                user_steps.pop(user_id, None)
+            final_est = run_est or est
+            if verdict == 'converted':
+                if direction == 'sats_to_usdb':
+                    src = f"{int(final_est.get('amount_in') or 0):,} {t(user_id, 'sats_unit')}"
+                    dst = _fmt_wd_est(int(final_est.get('amount_out') or usdb_base) / 1_000_000) + ' USDB'
+                else:
+                    src = _fmt_wd_est(usdb_base / 1_000_000) + ' USDB'
+                    dst = f"{int(final_est.get('amount_out') or 0):,} {t(user_id, 'sats_unit')}"
+                try:
+                    await client.send_message(
+                        user_id, t(user_id, "tok_swap_converted", src=src, dst=dst),
+                        buttons=menu_btn)
+                except Exception:
+                    pass
+            elif verdict in ('safe_failed', 'refunded'):
+                try:
+                    await client.send_message(user_id, t(user_id, "tok_swap_failed"),
+                                              buttons=menu_btn)
+                except Exception:
+                    pass
+            else:
+                try:
+                    await _admin_alert(f'user {user_id} swap conversion {claim_nonce} '
+                                       f'HELD — do not retry; manual reconciliation needed')
+                except Exception:
+                    pass
+                try:
+                    await client.send_message(
+                        user_id,
+                        t(user_id, "tok_swap_hold") + f"\n\nRef: `{claim_nonce}`",
+                        buttons=menu_btn)
+                except Exception:
+                    pass
             return
 
         if data == "tktrack":
@@ -4088,6 +5183,31 @@ async def callback_handler(event):
             if not (asset and chain and addr and amount):
                 await event.answer(t(user_id, "session_expired"), alert=True)
                 return
+            # owner order 2026-11-20: BEFORE claiming the withdrawal, run the
+            # automatic sats→USDB top-up leg when the stored quote's USDB
+            # debit exceeds the balance (the confirm screen already showed
+            # the auto-convert line). Runs claim-bound via the shared
+            # conversion machinery; any non-converted verdict or a balance
+            # still short stops here — the withdrawal attempt is never
+            # claimed, so nothing can send.
+            auto_sdk = None
+            try:
+                auto_sdk = await get_wallet(user_id)
+                proceed = await _maybe_auto_topup_usdb(event, user_id, auto_sdk, ud.get('tk_quote'))
+            except Exception as auto_e:
+                logging.error(f"auto top-up leg failed: {auto_e}")
+                proceed = False
+                try:
+                    await client.send_message(user_id, token_withdraw_notice(user_id, 'failed'),
+                                              buttons=[[Button.inline(t(user_id, "btn_back_menu"), b"back_to_menu")]])
+                except Exception:
+                    pass
+            finally:
+                if auto_sdk:
+                    await close_wallet(auto_sdk)
+            if not proceed:
+                user_steps.pop(user_id, None)
+                return
             try:
                 claimed = token_withdraw_claim(user_id, nonce, {
                     'asset': asset, 'chain': chain, 'address': addr, 'amount': amount,
@@ -4174,7 +5294,7 @@ async def callback_handler(event):
                 ud.pop("tk_address", None); ud.pop("tk_amount", None); ud.pop("tk_amount_base", None)
                 ud.pop("tk_dest_details", None)
                 ud.pop("tk_service_fee", None); ud.pop("tk_net_amount", None)
-                ud.pop("tk_fee_sats", None)
+                ud.pop("tk_fee_sats", None); ud.pop("tk_usd_input", None)
             except Exception:
                 logging.error('token withdrawal submission failed; check hold state')
                 if not sending:
@@ -7209,6 +8329,25 @@ async def parse_amount_input(text, usd_rate=None):
         return None, False, None
 
 
+def parse_ffio_unit_input(text):
+    """F3 ff.io send amount / F4 token-withdrawal amount: destination units
+    or dollars — sats are never asked in these flows. `$10` / `10$` →
+    (None, 10.0); `10.5` → (10.5, None); anything else → (None, None)."""
+    text = text.strip()
+    m = re.match(r'^\$(\d+(?:\.\d+)?)$|^(\d+(?:\.\d+)?)\$$', text)
+    if m:
+        return None, float(m.group(1) or m.group(2))
+    if re.fullmatch(r'\d+(?:\.\d+)?', text):
+        return float(text), None
+    return None, None
+
+
+def _fmt_ffio_units(x):
+    """Trim trailing zeros but keep thousands separators: 10.5 → '10.5',
+    1234.0 → '1,234', 0.123456 → '0.123456'."""
+    return f"{x:,.8f}".rstrip('0').rstrip('.')
+
+
 async def _step_webhook_url(event, user_id, text):
     """webhook_url_input step (item 26): register an HTTPS webhook."""
     url = text.strip()
@@ -8379,8 +9518,27 @@ async def message_handler(event):
                 ud["tk_dest_details"] = dest
                 user_steps[user_id] = "token_wd_amount"
                 ud_asset = (user_data.get(user_id) or {}).get("tk_asset", "USDT")
-                bal_usdb = await zt.usdb_human(sdk)
-                bal_line = zt.format_base_units(await zt.usdb_raw_balance(sdk), 6) + " USDB"
+                # F4: ask in DESTINATION token units; the spending capability
+                # (USDB balance + quoted sats→USDB top-up, fees netted) is a
+                # live estimate line — no USDB amount/balance is asked/shown.
+                # Quote failure keeps the line, minus the number
+                max_line = ""
+                try:
+                    max_base = await _token_wd_max_estimate(
+                        sdk, ud_asset, ud.get("tk_chain", ""),
+                        dest["address"], dest)
+                    if max_base:
+                        max_line = "\n" + t(
+                            user_id, "token_wd_max_est",
+                            amount=_fmt_wd_est(zt.from_base_units(int(max_base), 6)),
+                            asset=ud_asset)
+                    elif max_base is None:
+                        max_line = "\n" + t(user_id, "token_wd_max_est_none",
+                                            asset=ud_asset)
+                except Exception as max_e:
+                    logging.info(f"wd max estimate line skipped: {max_e}")
+                    max_line = "\n" + t(user_id, "token_wd_max_est_none",
+                                        asset=ud_asset)
                 try:
                     bounds = await zt.route_bounds(sdk, "send", ud_asset,
                                                    ud.get("tk_chain", ""),
@@ -8393,8 +9551,7 @@ async def message_handler(event):
                 bounds_note = ("\n" + "\n".join(note_lines)) if note_lines else ""
                 await event.respond(
                     t(user_id, "token_wd_amount",
-                      asset=ud_asset,
-                      balance=bal_line) + bounds_note,
+                      asset=ud_asset) + max_line + bounds_note,
                     buttons=[[Button.inline(t(user_id, "btn_wd_all"), f"tkwd_max:{ud_asset}"),
                               Button.inline(t(user_id, "btn_cancel"), b"back_to_menu")]])
             except Exception as e:
@@ -8410,21 +9567,39 @@ async def message_handler(event):
             try:
                 ud = user_data.get(user_id) or {}
                 sdk = await get_wallet(user_id)
-                amount = zt.parse_human_amount(text_in)
+                asset = ud.get("tk_asset", "USDT")
+                chain = ud.get("tk_chain", "")
+                addr = ud.get("tk_address", "")
+                # F4: the amount is the DESTINATION token units the user
+                # wants to receive — dollar ($-prefixed) input is rejected
+                # on this screen; only the ff.io send flow keeps $ input
+                unit_amount, usd_amount = parse_ffio_unit_input(text_in)
                 from decimal import Decimal, InvalidOperation
+                if usd_amount is not None:
+                    # $-prefixed/trailing-$ dollars — token units only here:
+                    # clear error, step unchanged so the user re-asks
+                    await event.respond(t(user_id, "token_wd_no_dollars",
+                                          asset=asset),
+                                        buttons=[[Button.inline(t(user_id, "btn_cancel"), b"back_to_menu")]])
+                    return
                 try:
-                    exact = Decimal(text_in.replace(',', '.').replace('٫', '.'))
-                    valid_units = exact.is_finite() and exact > 0 and exact * 1_000_000 == (exact * 1_000_000).to_integral_value()
+                    exact = None
+                    if unit_amount is not None:
+                        # unit input is the EXACT destination amount —
+                        # delivered verbatim (fees quoted on top of it)
+                        exact = Decimal(text_in)
                 except InvalidOperation:
-                    valid_units = False
-                if amount is None or not valid_units:
+                    exact = None
+                valid_units = (exact is not None and exact.is_finite() and exact > 0
+                               and exact * 1_000_000 == (exact * 1_000_000).to_integral_value())
+                if not valid_units:
                     await event.respond(t(user_id, "token_amount_bad"),
                                         buttons=[[Button.inline(t(user_id, "btn_cancel"), b"back_to_menu")]])
                     return
                 amount = str(exact)
                 try:
-                    _bounds = await zt.route_bounds(sdk, "send", ud.get("tk_asset", "USDT"),
-                                                    ud.get("tk_chain", ""),
+                    _bounds = await zt.route_bounds(sdk, "send", asset,
+                                                    chain,
                                                     cross_chain_address_details(ud.get('tk_dest_details')))
                     _min_usd = _bounds.get("min_usd")
                     if _min_usd and Decimal(amount) < Decimal(str(_min_usd)):
@@ -8435,14 +9610,6 @@ async def message_handler(event):
                 except Exception:
                     pass
                 raw_usdb = await zt.usdb_raw_balance(sdk)
-                if zt.to_base_units(amount, 6) > raw_usdb:
-                    await event.respond(t(user_id, "token_amount_high",
-                                          balance=zt.format_base_units(raw_usdb, 6) + ' USDB'),
-                                        buttons=[[Button.inline(t(user_id, "btn_cancel"), b"back_to_menu")]])
-                    return
-                asset = ud.get("tk_asset", "USDT")
-                chain = ud.get("tk_chain", "")
-                addr = ud.get("tk_address", "")
                 ud["tk_amount"] = amount
                 ud["tk_net_amount"] = amount
                 ud["tk_amount_base"] = zt.to_base_units(amount, 6)
@@ -8454,29 +9621,61 @@ async def message_handler(event):
                     await event.respond(token_withdraw_notice(user_id, 'failed'),
                                         buttons=[[Button.inline(t(user_id, "btn_cancel"), b"back_to_menu")]])
                     return
-                if quote[6] > await zt.usdb_raw_balance(sdk):
-                    await event.respond(t(user_id, "token_amount_high", balance=zt.format_base_units(await zt.usdb_raw_balance(sdk), 6)))
+                if quote[6] > raw_usdb:
+                    # F2: short on USDB (amount and/or fees) — offer
+                    # converting the shortfall from sats
+                    if await _token_wd_topup_or_short(event, user_id, sdk, amount, ud):
+                        return
+                    await event.respond(t(user_id, "token_amount_high"),
+                                        buttons=[[Button.inline(t(user_id, "btn_cancel"), b"back_to_menu")]])
                     return
-                total_note = ""
                 ud["tk_quote"] = quote
                 ud["tk_confirm_nonce"] = secrets.token_hex(12)
                 user_steps[user_id] = "token_wd_confirm"
                 await event.respond(
                     t(user_id, "token_wd_confirm",
-                      asset=asset, amount=zt.format_base_units(quote[8], quote[0][5]), address=addr,
+                      asset=asset, amount=amount, address=addr,
                       chain=chain.upper(), fee="—",
                       svc_fee="0",
-                      svc_sats="0", input_amount=zt.format_base_units(quote[6], 6),
-                      network_fee=q_fee, transfer_fee=str(quote[10]),
-                      net=amount, sats="—") + total_note,
+                      svc_sats="0",
+                      network_fee=q_fee,
+                      usd=f"${float(amount):,.2f}",
+                      net=amount, sats="—"),
                     buttons=[
                         [Button.inline(t(user_id, "btn_confirm_wd"), f"tkwd_go:{ud['tk_confirm_nonce']}".encode())],
                         [Button.inline(t(user_id, "btn_cancel"), b"back_to_menu")]
                     ])
             except Exception as e:
                 logging.error(f"token_wd_amount: {e}")
-                await event.respond(t(user_id, "err_generic", error=str(e)),
+                await event.respond(t(user_id, "err_generic",
+                                      error=zt.user_err_text(user_id, e)),
                                     buttons=[[Button.inline(t(user_id, "btn_cancel"), b"back_to_menu")]])
+            return
+
+        elif current_step == "cnv_amount":
+            # convert section amount step: typed amount is in SOURCE units
+            text_in = (text or "").strip()
+            if not text_in or text_in.startswith("/"):
+                return
+            sdk = None
+            try:
+                ud = user_data.get(user_id) or {}
+                direction = ud.get("cnv_direction")
+                if direction not in ('sats_to_usdb', 'usdb_to_sats'):
+                    user_steps.pop(user_id, None)
+                    await event.respond(t(user_id, "session_expired"),
+                                        buttons=[[Button.inline(t(user_id, "btn_cancel"), b"back_to_menu")]])
+                    return
+                sdk = await get_wallet(user_id)
+                await _cnv_show_proforma(event, user_id, sdk, direction, text_in)
+            except Exception as e:
+                logging.error(f"cnv_amount: {e}")
+                await event.respond(t(user_id, "err_generic",
+                                      error=zt.user_err_text(user_id, e)),
+                                    buttons=[[Button.inline(t(user_id, "btn_cancel"), b"convert")]])
+            finally:
+                if sdk:
+                    await close_wallet(sdk)
             return
 
         elif current_step == "exit_address_input":
@@ -9010,12 +10209,42 @@ async def message_handler(event):
                 ud = user_data.get(user_id, {})
                 to_ccy = ud.get('ffio_to_ccy', '?')
 
-                # Parse amount (returns tuple: amount_sats, is_usd, original_usd)
-                usd_rate = await get_usd_rate()
-                parsed = await parse_amount_input(text.strip(), usd_rate)
-                amount_sats = parsed[0] if parsed else None
+                # F3: the amount is in the destination currency's units, or
+                # dollars with the $ prefix — sats are never asked here.
+                unit_amount, usd_amount = parse_ffio_unit_input(text.strip())
+                if unit_amount is None and usd_amount is None:
+                    raise ValueError("Invalid amount")
 
-                if not amount_sats or amount_sats <= 0:
+                usd_rate = await get_usd_rate()
+                rate_type = ud.get('ffio_rate_type', 'float')
+
+                if unit_amount is not None:
+                    if unit_amount <= 0:
+                        raise ValueError("Invalid amount")
+                    # quote by the receive amount the user typed
+                    price_result = await ffio_get_price(
+                        "BTCLN", to_ccy, unit_amount, direction="to", rate_type=rate_type)
+                    if not (price_result and price_result.get('code') == 0 and price_result.get('data')):
+                        error_msg = price_result.get('msg', 'Unknown error') if price_result else 'API error'
+                        await event.reply(t(user_id, "ff_quote_err_short", error=error_msg), buttons=[[Button.inline(t(user_id, "btn_back"), b"send_exchange")]])
+                        user_steps.pop(user_id, None)
+                        return
+                    price_data = price_result['data']
+                    from_amount = price_data.get('from', {}).get('amount')
+                    if not from_amount or float(from_amount) <= 0:
+                        raise ValueError("Invalid amount")
+                    amount_sats = int(round(float(from_amount) * SATS_PER_BTC))
+                    receive_amount = price_data.get('to', {}).get('amount') or unit_amount
+                else:
+                    if usd_amount <= 0:
+                        raise ValueError("Invalid amount")
+                    if not usd_rate:
+                        await event.reply(t(user_id, "ffio_unit_no_rate"), buttons=[[Button.inline(t(user_id, "btn_back"), b"send_exchange")]])
+                        return
+                    amount_sats = usd_to_sats(usd_amount, usd_rate) or 0
+                    receive_amount = None  # quoted from the sats side below
+
+                if amount_sats <= 0:
                     raise ValueError("Invalid amount")
 
                 balance = await get_balance(user_id)
@@ -9044,14 +10273,17 @@ async def message_handler(event):
                 ud['ffio_amount_sats'] = amount_sats
                 amount_btc = amount_sats / SATS_PER_BTC  # pinned semantics: float BTC to ff.io
 
-                # Get price quote
+                # Get price quote (unit path already holds it from the "to"
+                # quote; the $ path needs the sats-side quote to learn the
+                # exact receive units)
                 try:
-                    rate_type = ud.get('ffio_rate_type', 'float')
-                    price_result = await ffio_get_price("BTCLN", to_ccy, amount_btc, rate_type=rate_type)
+                    if receive_amount is None:
+                        price_result = await ffio_get_price("BTCLN", to_ccy, amount_btc, rate_type=rate_type)
                     if price_result and price_result.get('code') == 0 and price_result.get('data'):
                         price_data = price_result['data']
                         from_data = price_data.get('from', {})
-                        receive_amount = price_data.get('to', {}).get('amount', '?')
+                        if receive_amount is None:
+                            receive_amount = price_data.get('to', {}).get('amount', '?')
                         rate = price_data.get('to', {}).get('rate', '?')
 
                         # Double-check min/max from API response
@@ -9074,7 +10306,6 @@ async def message_handler(event):
                             )
                             return
 
-                        amount_display = await format_amount_with_usd(amount_sats, user_id)
                         min_max_note = ""
                         if api_min or api_max:
                             try:
@@ -9084,10 +10315,29 @@ async def message_handler(event):
                             except:
                                 pass
 
+                        # lightning fee estimate for paying the ff.io deposit
+                        # invoice: read-only prepare on a self invoice of the
+                        # same size; "—" when it can't be estimated
+                        fee_sats = None
+                        try:
+                            fee_invoice = await create_invoice(user_id, amount_sats=amount_sats)
+                            _prep, fee_sats, _spark = await prepare_payment(user_id, fee_invoice)
+                        except Exception:
+                            fee_sats = None
+
+                        usd_est = sats_to_usd(amount_sats, usd_rate)
+                        try:
+                            unit_disp = _fmt_ffio_units(float(receive_amount))
+                        except (TypeError, ValueError):
+                            unit_disp = str(receive_amount)
+
                         await event.reply(
-                            t(user_id, "ff_quote_send", amount=amount_display,
-                              recv=receive_amount, ccy=to_ccy, rate=rate,
-                              limits=min_max_note),
+                            t(user_id, "ff_quote_send_unit",
+                              unit=unit_disp, ccy=to_ccy,
+                              usd=(f"≈ ${usd_est:,.2f}" if usd_est is not None else "—"),
+                              sats=f"{amount_sats:,} {t(user_id, 'sats_unit')}",
+                              fee=(f"~{fee_sats:,} {t(user_id, 'sats_unit')}" if fee_sats is not None else "—"),
+                              rate=rate, limits=min_max_note),
                             buttons=[
                                 [Button.inline(t(user_id, "btn_create_order"), b"snd_ex_confirm_yes")],
                                 [Button.inline(t(user_id, "btn_cancel_x"), b"send_exchange")]
@@ -9101,7 +10351,7 @@ async def message_handler(event):
                     await event.reply(t(user_id, "err_alert_line", error=str(e)), buttons=[[Button.inline(t(user_id, "btn_back"), b"send_exchange")]])
                     user_steps.pop(user_id, None)
             except ValueError:
-                await event.reply(t(user_id, "ff_invalid_amount_sats"))
+                await event.reply(t(user_id, "ff_invalid_amount_unit"))
 
         elif current_step == "receive_memo":
             memo = text.strip()
@@ -9714,12 +10964,28 @@ async def token_audit_handler(event):
             tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             gate = 'token_withdraw_migration' in tables and bool(conn.execute('SELECT 1 FROM token_withdraw_migration WHERE id=1').fetchone())
             rows = conn.execute("SELECT user_id, nonce, status FROM token_withdraw_attempts WHERE status NOT IN ('safe_failed','delivered','refunded') ORDER BY updated LIMIT 30").fetchall() if 'token_withdraw_attempts' in tables else []
+            conv_rows = []
+            if 'token_conversions' in tables:
+                for uid, nonce, direction, status, pid, raw_details in conn.execute(
+                        "SELECT user_id, nonce, direction, status, payment_id, details "
+                        "FROM token_conversions WHERE status IN ('held','claimed','converting') "
+                        "ORDER BY updated LIMIT 30").fetchall():
+                    try:
+                        pid = str((json.loads(raw_details or '{}').get('send_payment_id'))
+                                  or pid or '')
+                    except Exception:
+                        pass
+                    conv_rows.append((uid, nonce, direction, status, pid))
         lines = [f'Historical audit gate: {"open" if gate else "CLOSED"}. Untracked old sends are not discoverable here.',
                  'Review: /token_audit review USER_ID NONCE',
+                 'Conversion review: /token_audit creview USER_ID NONCE',
                  'Hold an untracked historical attempt: /token_audit hold USER_ID',
                  'After auditing ALL historical settlements, including untracked sends, and recording holds for unresolved cases: /token_audit attest_all_history_audited',
                  'First 30 held attempts (no automatic resend):']
         lines.extend(f'{uid} {nonce} {status}' for uid, nonce, status in rows)
+        lines.append('Unresolved token conversions (held/claimed/converting):')
+        lines.extend(f'{uid} {nonce} {direction} {status} {pid or "-"}'
+                     for uid, nonce, direction, status, pid in conv_rows)
         await event.respond('\n'.join(lines))
     elif len(args) == 2 and args[1] == 'attest_all_history_audited':
         token_withdraw_migration_ack(event.sender_id)
@@ -9730,6 +10996,9 @@ async def token_audit_handler(event):
     elif len(args) == 4 and args[1] == 'review' and args[2].isdigit():
         result = await token_withdraw_reconcile(event.sender_id, int(args[2]), args[3])
         await event.respond(f'Review result: {result}. Only delivered, refunded or safe_failed clear holds; all other results remain held. Never retry an ambiguous send.')
+    elif len(args) == 4 and args[1] == 'creview' and args[2].isdigit():
+        result = await token_conversion_reconcile(event.sender_id, int(args[2]), args[3])
+        await event.respond(f'Conversion review result: {result}. Only completed destination evidence clears a hold to converted; anything weaker stays held. Never retry an ambiguous conversion.')
     else:
         await event.respond('Use /token_audit for instructions.')
 

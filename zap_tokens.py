@@ -42,8 +42,10 @@ _TOKEN_ERR_KEYS = {
     "prepared route or destination changed": "tok_route_changed",
     "unexpected funding or conversion": "tok_unexpected_funding",
     "invalid quote amounts": "tok_invalid_quote",
+    "missing conversion estimate": "tok_missing_conversion_estimate",
     "unsupported withdrawal provider": "tok_unsupported_provider",
     "missing quote correlation": "tok_missing_correlation",
+    "exact destination unavailable": "tok_wd_no_exact",
 }
 
 
@@ -54,6 +56,13 @@ def user_err_text(uid, err):
     s = str(err)
     key = _TOKEN_ERR_KEYS.get(s)
     return t(uid, key) if key else s
+
+
+def is_coded_error(err):
+    """True when user_err_text() translates this error into a pack key.
+    Callers that normally swallow quote failures re-raise coded ones so
+    the user sees the specific message (e.g. exact-destination refused)."""
+    return str(err) in _TOKEN_ERR_KEYS
 
 
 # ---------------------------------------------------------------------------
@@ -310,6 +319,129 @@ async def convert_sats_to_usdb(sdk, usdb_base: int):
     raise RuntimeError("conversion not confirmed")
 
 
+# ---------------------------------------------------------------------------
+# Spark self-conversions USDB <-> sats (AMM via self-address send).
+# Preparation is read-only; the caller owns durable claims and evidence.
+
+async def _self_spark_address(sdk):
+    resp = await sdk.receive_payment(request=bss.ReceivePaymentRequest(
+        payment_method=bss.ReceivePaymentMethod.SPARK_ADDRESS()))
+    return resp.payment_request
+
+
+async def prepare_usdb_to_sats(sdk, usdb_base: int):
+    """Prepare an exact-amount USDB->sats self-address conversion
+    (TO_BITCOIN). Read-only: preparation never moves funds. The quote rides
+    in prep.conversion_estimate — persist it with the claim BEFORE sending."""
+    if int(usdb_base or 0) <= 0:
+        raise RuntimeError("invalid amount")
+    my_addr = await _self_spark_address(sdk)
+    req = bss.PrepareSendPaymentRequest(
+        payment_request=bss.PaymentRequest.INPUT(input=my_addr),
+        amount=int(usdb_base),
+        token_identifier=USDB_TOKEN_ID,
+        conversion_options=bss.ConversionOptions(
+            conversion_type=bss.ConversionType.TO_BITCOIN(
+                from_token_identifier=USDB_TOKEN_ID)),
+        fee_policy=None,
+    )
+    return await sdk.prepare_send_payment(request=req), my_addr
+
+
+async def prepare_sats_to_usdb(sdk, usdb_base: int):
+    """Prepare an exact-output sats->USDB self-address conversion
+    (FROM_BITCOIN): amount is the desired USDB output, conversion_estimate
+    .amount_in is the sats it will cost. Read-only."""
+    if int(usdb_base or 0) <= 0:
+        raise RuntimeError("invalid amount")
+    my_addr = await _self_spark_address(sdk)
+    req = bss.PrepareSendPaymentRequest(
+        payment_request=bss.PaymentRequest.INPUT(input=my_addr),
+        amount=int(usdb_base),
+        token_identifier=USDB_TOKEN_ID,
+        conversion_options=bss.ConversionOptions(
+            conversion_type=bss.ConversionType.FROM_BITCOIN()),
+        fee_policy=None,
+    )
+    return await sdk.prepare_send_payment(request=req), my_addr
+
+
+def conversion_estimate_of(prep, direction: str, usdb_base: int):
+    """Fingerprint the SDK's own conversion quote for claim persistence.
+    Raises on any malformed estimate — never send on an unquotable path."""
+    est = getattr(prep, "conversion_estimate", None)
+    if est is None:
+        raise RuntimeError("missing conversion estimate")
+    amount_in = int(getattr(est, "amount_in", 0) or 0)
+    amount_out = int(getattr(est, "amount_out", 0) or 0)
+    fee = int(getattr(est, "fee", 0) or 0)
+    if amount_in <= 0 or amount_out <= 0 or fee < 0 or int(usdb_base) <= 0:
+        raise RuntimeError("invalid amount")
+    return {"direction": direction, "usdb_base": int(usdb_base),
+            "amount_in": amount_in, "amount_out": amount_out, "fee": fee}
+
+
+async def execute_conversion(sdk, prep):
+    """Submit once. Any exception may have occurred after funds were sent."""
+    resp = await sdk.send_payment(
+        request=bss.SendPaymentRequest(prepare_response=prep, options=None))
+    return getattr(resp, "payment", None)
+
+
+def conversion_destination_outcome(payment):
+    """Destination-leg verdict of a self-address AMM conversion.
+
+    PaymentStatus.COMPLETED is the SOURCE leg only: delivery requires the
+    AMM conversion info itself COMPLETED (the caller must additionally
+    observe the funds landing). REFUND_NEEDED is NOT a refund; a missing or
+    non-AMM conversion info stays unknown — never infer from absence."""
+    try:
+        ci = payment.details.conversion_info
+        if (payment.payment_type != bss.PaymentType.SEND
+                or not isinstance(ci, bss.ConversionInfo.AMM)):
+            return "unknown"
+        status = bss.ConversionStatus
+        if ci.status == status.COMPLETED:
+            return "delivered" if payment.status == bss.PaymentStatus.COMPLETED else "unknown"
+        if ci.status == status.PENDING:
+            return "pending"
+        if ci.status == status.REFUNDED:
+            return "refunded" if payment.status == bss.PaymentStatus.COMPLETED else "unknown"
+        if ci.status == status.REFUND_NEEDED:
+            return "refund_needed"
+        if ci.status == status.FAILED:
+            return "failed_unproven"
+    except (AttributeError, TypeError, ValueError):
+        pass
+    return "unknown"
+
+
+def conversion_review_evidence(payment, direction: str):
+    """Manual-review destination evidence for a conversion send payment.
+
+    Same strictness as conversion_destination_outcome: a COMPLETED source
+    status alone never proves the destination leg. For sats_to_usdb the
+    destination leg IS the USDB token payment itself, so the payment's own
+    TOKEN details carrying the USDB metadata also count as delivery (the
+    2026-11 held-conversion incident shape). Returns 'delivered' only on
+    real destination evidence; anything else stays for manual review."""
+    try:
+        if payment.status != bss.PaymentStatus.COMPLETED:
+            return "not_completed"
+        outcome = conversion_destination_outcome(payment)
+        if direction == "sats_to_usdb":
+            details = getattr(payment, "details", None)
+            md = getattr(details, "metadata", None)
+            if (isinstance(details, bss.PaymentDetails.TOKEN)
+                    and md is not None
+                    and md.identifier == USDB_TOKEN_ID):
+                return "delivered"
+        return outcome
+    except (AttributeError, TypeError, ValueError):
+        pass
+    return "unknown"
+
+
 async def prepare_withdraw(sdk, asset_symbol: str, chain: str, dest_address: str,
                            amount_external_base: int, address_details=None):
     """Prepare a USDB-funded withdrawal without performing a conversion."""
@@ -343,12 +475,21 @@ async def prepare_withdraw(sdk, asset_symbol: str, chain: str, dest_address: str
         amount=amount_external_base,
         token_identifier=token_identifier,
         conversion_options=None,
-        fee_policy=bss.FeePolicy.FEES_INCLUDED,
+        # destination-exact quoting (owner: the typed amount is what must
+        # arrive): FEES_EXCLUDED sizes the RECEIVING end — the quoted debit
+        # carries all fees on top instead of shaving the delivery.
+        fee_policy=bss.FeePolicy.FEES_EXCLUDED,
     )
     # Preparation is read-only: never convert funds as a side effect of quoting.
     prep = await sdk.prepare_send_payment(request=req)
     pm = getattr(prep, "payment_method", None)
     amount_in_needed = int(getattr(pm, "amount_in", 0) or 0)
+    # Exactness contract: the prepare must have run FEES_EXCLUDED. A quote
+    # that came back fees-included (e.g. an auto-injected conversion path,
+    # which the SDK always runs FeesIncluded) would deliver LESS than the
+    # typed amount — refuse it instead of short-delivering.
+    if getattr(pm, "fee_mode", None) != bss.CrossChainFeeMode.FEES_EXCLUDED:
+        raise RuntimeError("exact destination unavailable")
     return prep, entry, spark_asset, amount_in_needed, req
 
 
@@ -377,12 +518,18 @@ def withdraw_quote(prep, requested_route, address, token_identifier):
     if identity != _route_identity(requested_route) or pm.recipient_address != address:
         raise ValueError('prepared route or destination changed')
     if (prep.token_identifier != token_identifier or prep.conversion_estimate is not None
-            or prep.fee_policy != bss.FeePolicy.FEES_INCLUDED):
+            or prep.fee_policy != bss.FeePolicy.FEES_EXCLUDED):
         raise ValueError('unexpected funding or conversion')
+    if getattr(pm, 'fee_mode', None) != bss.CrossChainFeeMode.FEES_EXCLUDED:
+        # fees would come OUT of the delivery — never short-deliver
+        raise ValueError('exact destination unavailable')
     amounts = tuple(int(getattr(pm, key)) for key in
                     ('amount_in', 'asset_amount_in', 'estimated_out', 'fee_amount',
                      'source_transfer_fee_sats'))
-    if min(amounts) < 0 or not amounts[0] or not amounts[2] or int(prep.amount) != amounts[0]:
+    # destination-exact: the request sized the receiving end, so the quoted
+    # delivery target must be at least the requested amount (the provider's
+    # overpay pad may land above it, never below); the debit must be positive.
+    if min(amounts) < 0 or not amounts[0] or not amounts[2] or int(prep.amount) > amounts[2]:
         raise ValueError('invalid quote amounts')
     return (identity, address, token_identifier, int(prep.amount), str(prep.fee_policy),
             str(pm.fee_mode), *amounts)

@@ -1,5 +1,24 @@
 # Changelog — Zap Wallet Bot
 
+## v3.5 (2026-11-20)
+
+- Live-rate order/trade cards show the actual fiat price (flag + amount +
+  currency-code line) instead of a free-text echo
+- Simplified lock-stage trade cards
+- Done-trade announcements posted to the list channel, with a boot backfill
+  sweep for posts missed while the bot was down
+- Fix: stale wizard step no longer hijacks chats with an active trade
+  (active-trade chat precedence)
+- Token conversion re-checks the destination balance right before holding,
+  plus a /token_audit consistency review
+- Fix: history entries show correct token amount and ticker
+- USDB dollar balance shown on the home card
+- New sats ⇄ USDB convert section
+- Auto USDB top-up for USDT/USCD sends and withdrawals
+- Max-send estimate now includes the USDB balance
+- FA typography conventions: sats word next to numbers, «به» instead of bidi
+  arrows, label-newline-value cards, spaced home card, trailing flag
+
 ## v3.4 (2026-11-18)
 
 - Trade fees (0.5% seller fee) auto-sent to the owner wallet on settlement,
