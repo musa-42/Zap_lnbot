@@ -77,13 +77,23 @@ FFIO_API_SECRET=
 FFIO_REFCODE=
 BACKUP_CHANNEL_ID=0               # private channel id for periodic backups
 P2P_LIST_CHANNEL=0                # public channel id for P2P order listings
+P2P_CHANNEL_LINK=                 # public link of the P2P orders channel (optional override)
 P2P_TEST_USERS=all                # or comma-separated user ids while testing
+```
+
+The data dir — bot DB, P2P DB, escrow wallet/seed and the `.env` file itself —
+is resolved by `zap_paths.py`: `ZAP_DATA_DIR` from the **process environment**
+(it is read before `.env` is loaded, so it cannot come from the file), else
+the working directory (the systemd sample below uses `WorkingDirectory`).
+
+```ini
+ZAP_DATA_DIR=/opt/zap-lnbot       # optional; defaults to the working directory
 ```
 
 ### Run
 
 ```bash
-python3 zap_wallet_bot_v32.py
+python3 zap_wallet_bot_v33.py
 ```
 
 The bot token is read from `.env` (with a hidden `getpass` prompt fallback).
@@ -99,7 +109,7 @@ After=network-online.target
 
 [Service]
 WorkingDirectory=/opt/zap-lnbot
-ExecStart=/usr/bin/python3 zap_wallet_bot_v32.py
+ExecStart=/usr/bin/python3 zap_wallet_bot_v33.py
 Restart=always
 RestartSec=5
 
@@ -110,11 +120,11 @@ WantedBy=multi-user.target
 ## 🗂 Project Structure
 
 ```
-zap_wallet_bot_v32.py   # main bot: handlers, wallet logic, exchange
+zap_wallet_bot_v33.py   # main bot: handlers, wallet logic, exchange
+zap_paths.py            # resolves the data dir (ZAP_DATA_DIR, else the working dir) for every storage path
 zap_p2p.py              # P2P exchange: escrow, trades, disputes
 zap_tokens.py           # tokens (Spark assets): deposit / cross-chain withdraw
 zap_i18n.py             # i18n engine + 12 language packs
-test_*.py               # offline regression test suite
 .env                    # secrets (never committed)
 ```
 
@@ -209,13 +219,22 @@ FFIO_API_SECRET=
 FFIO_REFCODE=
 BACKUP_CHANNEL_ID=0               # آی‌دی کانال خصوصی برای بکاپ دوره‌ای
 P2P_LIST_CHANNEL=0                # آی‌دی کانال عمومی سفارش‌های P2P
+P2P_CHANNEL_LINK=                 # لینک عمومی کانال سفارش‌های P2P (اختیاری)
 P2P_TEST_USERS=all                # یا آی‌دی‌ها با کاما برای فاز تست
+```
+
+پوشهٔ داده — دیتابیس بات، دیتابیس P2P، کیف‌پول و seed اسکرو و خودِ فایل `.env` —
+توسط `zap_paths.py` پیدا می‌شه: `ZAP_DATA_DIR` از **محیط پروسه** (قبل از خونده‌شدن
+`.env` خونده می‌شه، پس نمی‌تونه داخل فایل بیاد)، وگرنه پوشهٔ کاری.
+
+```ini
+ZAP_DATA_DIR=/opt/zap-lnbot       # اختیاری؛ پیش‌فرض پوشهٔ کاری
 ```
 
 **اجرا:**
 
 ```bash
-python3 zap_wallet_bot_v32.py
+python3 zap_wallet_bot_v33.py
 ```
 
 توکن بات از `.env` خونده می‌شه (با fallback ورود مخفی `getpass`).

@@ -1,14 +1,76 @@
+# v33: the startup data-dir guard comes FIRST. The module body below already
+# touches storage at import/exec time (`db = KeyValueSqlite(...)` creates
+# db-bot.sqlite, the Telethon session file is cwd-relative), so when this file
+# is run as a script the guard has to run before any of that — a call placed
+# first inside the late __main__ block at the bottom ran too late. The guard
+# needs only os/sys/logging + zap_paths (assignment-only module).
+import logging
+import os
+import sys
+import zap_paths  # v33: the data dir every storage path resolves from
+
+
+# ==================== STARTUP DATA-DIR GUARD (v33) ====================
+def _startup_data_dir_guard():
+    """Refuse to start against an empty (wrong) data dir. Startup path only.
+
+    Every storage path resolves from zap_paths.DATA_DIR (ZAP_DATA_DIR, else
+    the working directory). If the bot DB or the p2p DB is missing there, the
+    process is looking at the wrong directory: going on would create fresh
+    empty databases next to the code while the real wallets, the escrow seed
+    and the p2p state stay invisible. It is the first thing that runs when the
+    file is executed as a script (the __main__ block right below): before any
+    third-party import, load_dotenv or DB object. It never runs at import time
+    (tests import the module).
+
+    The reason goes to the log AND to stderr: this runs before
+    logging.basicConfig, so with no logging handler yet the explicit stderr
+    write is what journalctl shows (logging's last-resort handler would drop
+    the INFO-level bypass notice and print the abort a second time).
+    """
+    if os.environ.get('ZAP_ALLOW_EMPTY_DATA_DIR') == '1':
+        msg = 'ZAP_ALLOW_EMPTY_DATA_DIR=1: empty data dir check skipped'
+        if logging.getLogger().handlers:
+            logging.info(msg)
+        print(msg, file=sys.stderr, flush=True)
+        return
+    present = {zap_paths.DB_PATH: os.path.exists(zap_paths.DB_PATH),
+               zap_paths.P2P_DB_PATH: os.path.exists(zap_paths.P2P_DB_PATH)}
+    if all(present.values()):
+        return
+    lines = ['Startup aborted: the data dir looks empty.',
+             f'  data dir: {zap_paths.DATA_DIR}']
+    lines += [f'  {"MISSING" if not ok else "present"}: {p}' for p, ok in present.items()]
+    lines += ['Fix: run the bot with its working directory set to the data dir '
+              '(systemd: WorkingDirectory=/opt/zap-lnbot) or point ZAP_DATA_DIR at it '
+              '(ZAP_DATA_DIR=/opt/zap-lnbot).',
+              'Fresh install only: ZAP_ALLOW_EMPTY_DATA_DIR=1 skips this check.']
+    msg = '\n'.join(lines)
+    if logging.getLogger().handlers:
+        logging.error(msg)
+    print(msg, file=sys.stderr, flush=True)
+    raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    # v33: first — nothing below (module-level storage included) may touch
+    # storage on an empty data dir
+    _startup_data_dir_guard()
+    # v33 (security, item 12): everything this process creates from here on
+    # (storage files, sqlite journals, temp snapshots) is owner-only unless a
+    # step widens it deliberately. Set ONCE, in the real startup path — never
+    # at import time (the offline tests import nothing of the bot).
+    os.umask(0o077)
+
+
 from telethon import TelegramClient, events, Button
 from keyvalue_sqlite import KeyValueSqlite
 from breez_sdk_spark import *
 from mnemonic import Mnemonic
-import logging
 import asyncio
 import io
-import os
 from dotenv import load_dotenv
 from datetime import datetime, timedelta
-import sys
 import threading
 import contextlib
 from telethon.tl.types import Channel
@@ -40,7 +102,10 @@ import zap_p2p
 import zap_tokens as zt
 
 
-load_dotenv()
+# v33: .env lives in the data dir, not next to the code. DATA_DIR is resolved
+# (in zap_paths) from the real environment before this line, so ZAP_DATA_DIR
+# itself cannot come from .env.
+load_dotenv(zap_paths.ENV_PATH)
 
 # Enable logging
 logging.basicConfig(
@@ -303,7 +368,7 @@ BACKUP_INCLUDE_SOURCE = os.getenv("BACKUP_INCLUDE_SOURCE", "1") == "1"
 
 
 # Database configuration with lock
-DB_PATH = './db-bot.sqlite'
+DB_PATH = zap_paths.DB_PATH
 db = KeyValueSqlite(DB_PATH, 'table-name')
 db_lock = threading.Lock()  # Thread-safe database access
 init_i18n(db)  # i18n per-user language store
@@ -477,6 +542,73 @@ def user_lock(uid):
     return lock
 
 
+# v33 (security, item 10): per-user token bucket for the SDK-backed READ
+# lookups (main menu / balance, history, deposit addresses, recommended fees,
+# wallet sync, buy link, contacts). Every one of them opens the wallet and
+# awaits the Spark SDK, and one wedged call used to freeze every wallet touch
+# bot-wide (SDK_READ_TIMEOUT_SECS) — a user hammering these handlers queued an
+# unbounded number of them. In-memory only (no DB): the dict is touched
+# between awaits on the single event loop, so no lock is needed. Spend is
+# counted per Telegram user id; a limited request is answered ONCE with
+# `rate_limited` and the lookup never starts.
+# The budget is sized for SCRIPTS AND ABUSE ONLY — never for a human browsing:
+# 12 lookups per 20 s leaves room for someone tapping through the menus about
+# every 1.5 s. The first budget (6) was tripped by a user simply exploring.
+RATE_LIMIT_CALLS = 12
+RATE_LIMIT_WINDOW_SECS = 20
+RATE_LIMIT_MAX_KEYS = 10000
+_rl_buckets = {}
+
+# Callback data of the read-only SDK lookups (exact values / prefixes).
+RATE_LIMITED_CALLBACKS = ('buy', 'fees', 'sync', 'contacts', 'history', 'receive',
+                          'receive_lightning', 'receive_onchain', 'unclaimed_deposits',
+                          'back_to_menu', 'refresh')
+RATE_LIMITED_CALLBACK_PREFIXES = ('history_page_', 'track_', 'show_balance_', 'tkdasset:', 'tkdep:')
+
+
+def _rl_limited_callback(data):
+    return data in RATE_LIMITED_CALLBACKS or data.startswith(RATE_LIMITED_CALLBACK_PREFIXES)
+
+
+def _rl_allow(key):
+    """Consume one token for `key`; False once the window's budget is spent."""
+    now = time_module.monotonic()
+    if len(_rl_buckets) >= RATE_LIMIT_MAX_KEYS:
+        # bounded memory: forget users whose whole window has elapsed
+        for stale in [k for k, stamps in _rl_buckets.items()
+                      if now - stamps[-1] >= RATE_LIMIT_WINDOW_SECS]:
+            del _rl_buckets[stale]
+    stamps = _rl_buckets.setdefault(key, [])
+    while stamps and now - stamps[0] >= RATE_LIMIT_WINDOW_SECS:
+        stamps.pop(0)
+    if len(stamps) >= RATE_LIMIT_CALLS:
+        return False
+    stamps.append(now)
+    return True
+
+
+async def _rl_guard(event, uid=None):
+    """Rate-limit gate in front of ONE SDK-backed lookup: True = proceed.
+
+    When the user's budget is spent it replies once with `rate_limited` — a
+    callback tap as a toast (nothing is edited), a command as one reply — and
+    the caller must return immediately. An anonymous channel poster (no user
+    id) is keyed by its chat."""
+    key = uid if uid is not None else getattr(event, 'sender_id', None)
+    if key is None:
+        key = f'chat:{getattr(event, "chat_id", None)}'
+    if _rl_allow(key):
+        return True
+    try:
+        if hasattr(event, 'data'):
+            await event.answer(t(key, 'rate_limited'))
+        else:
+            await event.respond(t(key, 'rate_limited'))
+    except Exception:
+        pass
+    return False
+
+
 def sanitize_memo(text):
     """Remove non-printable characters from memo text for Lightning invoices"""
     if not text:
@@ -494,11 +626,16 @@ def sanitize_memo(text):
 #    DB ever leaks. Legacy SHA-256 hashes are still verified (constant-time) and
 #    then transparently upgraded to bcrypt on the next successful login.
 #  - Online guessing is throttled: after MAX_PASSWORD_ATTEMPTS wrong attempts
-#    the account is locked for PASSWORD_LOCKOUT_MINUTES minutes. Enforcement
-#    lives inside verify_send_password(), so every call site is protected.
+#    the account is locked. Enforcement lives inside verify_send_password(),
+#    so every call site is protected.
+#  - v33 (security, item 11): the lockout ESCALATES with every lockout served
+#    without a successful verification in between — 15, 30, 60, 120, 240, 480,
+#    1440 minutes, then 1440 for every further one. The flat 15 minutes let an
+#    attacker keep 5 guesses per quarter hour forever (480 a day).
 BCRYPT_COST = 12
 MAX_PASSWORD_ATTEMPTS = 5
-PASSWORD_LOCKOUT_MINUTES = 15
+PASSWORD_LOCKOUT_SCHEDULE_MINUTES = (15, 30, 60, 120, 240, 480, 1440)
+PASSWORD_LOCKOUT_MINUTES = PASSWORD_LOCKOUT_SCHEDULE_MINUTES[0]   # first lockout
 _BCRYPT_PW_MAXBYTES = 72  # bcrypt only uses the first 72 bytes of a password
 
 
@@ -556,14 +693,24 @@ def is_password_locked(user_id) -> bool:
 
 
 def _record_password_failure(user_id):
-    """Record a failed attempt and lock if the threshold is reached."""
+    """Record a failed attempt and lock if the threshold is reached.
+
+    v33 (security, item 11): the lock length follows
+    PASSWORD_LOCKOUT_SCHEDULE_MINUTES, indexed by how many lockouts the user
+    has already served without a successful verification (`lock_cycles`, kept
+    in this same persisted entry; absent on pre-fix entries = 0). The counter
+    is wiped with the entry by _clear_password_failures — a correct password,
+    setting or removing the password starts the schedule over."""
     data = _get_password_failures()
     key = str(user_id)
     info = data.get(key) or {'count': 0}
     info['count'] = info.get('count', 0) + 1
     if info['count'] >= MAX_PASSWORD_ATTEMPTS:
-        info['locked_until'] = (datetime.now() + timedelta(minutes=PASSWORD_LOCKOUT_MINUTES)).isoformat()
+        cycles = int(info.get('lock_cycles') or 0) + 1
+        minutes = PASSWORD_LOCKOUT_SCHEDULE_MINUTES[min(cycles, len(PASSWORD_LOCKOUT_SCHEDULE_MINUTES)) - 1]
+        info['locked_until'] = (datetime.now() + timedelta(minutes=minutes)).isoformat()
         info['count'] = 0
+        info['lock_cycles'] = cycles
     data[key] = info
     _save_password_failures(data)
 
@@ -951,8 +1098,14 @@ async def ffio_log_order_to_channel(user_id, event, order, direction, from_ccy, 
         # Get user info
         sender = await event.get_sender()
         username = f"@{sender.username}" if sender and sender.username else "N/A"
-        first_name = sender.first_name if sender and sender.first_name else ""
-        last_name = sender.last_name if sender and sender.last_name else ""
+        # v33 security: display names are free text and the destination
+        # address/tag comes from the user — all rendered under parse_mode='md'.
+        # Names get the full markdown escape; a value inside a `code` span
+        # must stay copy-exact, so _md_code only drops a stray backtick.
+        # (Usernames are @-prefixed and Telegram restricts them to
+        # [A-Za-z0-9_], which cannot carry a Telethon delimiter.)
+        first_name = _md_escape_full(sender.first_name) if sender and sender.first_name else ""
+        last_name = _md_escape_full(sender.last_name) if sender and sender.last_name else ""
         lang = sender.lang_code if sender and hasattr(sender, 'lang_code') and sender.lang_code else "N/A"
 
         order_id = order.get('id', 'N/A')
@@ -976,13 +1129,13 @@ async def ffio_log_order_to_channel(user_id, event, order, direction, from_ccy, 
             f"**From:**\n"
             f"• Coin: {from_info.get('coin', 'N/A')} ({from_info.get('name', '')})\n"
             f"• Amount: {from_info.get('amount', 'N/A')}\n"
-            f"• Address: `{from_info.get('address', 'N/A')}`\n"
-            + (f"• Tag: `{from_info.get('tag')}`\n" if from_info.get('tag') else "")
+            f"• Address: `{_md_code(from_info.get('address', 'N/A'))}`\n"
+            + (f"• Tag: `{_md_code(from_info.get('tag'))}`\n" if from_info.get('tag') else "")
             + f"\n**To:**\n"
             f"• Coin: {to_info.get('coin', 'N/A')} ({to_info.get('name', '')})\n"
             f"• Amount: {to_info.get('amount', 'N/A')}\n"
-            f"• Address: `{to_info.get('address', 'N/A')}`\n"
-            + (f"• Tag: `{to_info.get('tag')}`\n" if to_info.get('tag') else "")
+            f"• Address: `{_md_code(to_info.get('address', 'N/A'))}`\n"
+            + (f"• Tag: `{_md_code(to_info.get('tag'))}`\n" if to_info.get('tag') else "")
             + f"\n"
             f"**Time:**\n"
             f"• Created: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
@@ -1263,6 +1416,30 @@ def _md_escape(s):
     return s
 
 
+def _md_escape_full(s):
+    """v33 (security): _md_escape plus every other delimiter Telethon's default
+    Markdown parser honours — [ ] ) ~ ` > — for attacker-controlled display
+    text rendered outside a code span (names in the FF.io order log and in
+    zap mentions). A bare ] otherwise ends a [label](url) mention early.
+    Telethon never un-escapes: the backslashes are what the user sees."""
+    s = _md_escape(str(s))
+    for ch in '[])~>':
+        s = s.replace(ch, '\\' + ch)
+    # The backtick is a ONE-character delimiter: Telethon just looks for the
+    # next '`', so a backslash in front of it changes nothing (`\`y\`` is still
+    # a code span) — it is swapped for a look-alike instead.
+    return s.replace('`', '´')
+
+
+def _md_code(v):
+    """v33 (security): a user-controlled value that goes INSIDE a `code` span
+    (FF.io destination address/tag in the order log). Telethon takes code-span
+    content verbatim — backslash escapes would be printed as-is and break
+    copy-paste — so the value stays exact except for the one byte that could
+    close the span early."""
+    return str(v).replace('`', '')
+
+
 def cross_chain_address_details(dest_details):
     """Build SDK CrossChainAddressDetails from a parse_external_address dict."""
     if not isinstance(dest_details, dict):
@@ -1467,20 +1644,6 @@ def token_conversion_promote(user_id, nonce):
             "WHERE user_id=? AND nonce=? AND status='queued'",
             (time_module.time(), user_id, nonce))
         return row.rowcount == 1
-
-
-def token_conversion_active(user_id):
-    """True when the user has an unresolved conversion (claim/hold safety)."""
-    import sqlite3
-    with sqlite3.connect(DB_PATH, timeout=10) as conn:
-        conn.execute("""CREATE TABLE IF NOT EXISTS token_conversions (
-            nonce TEXT PRIMARY KEY, user_id INTEGER NOT NULL, kind TEXT NOT NULL,
-            direction TEXT NOT NULL, status TEXT NOT NULL, usdb_base INTEGER NOT NULL,
-            payment_id TEXT NOT NULL, details TEXT NOT NULL, updated REAL NOT NULL)""")
-        return conn.execute(
-            "SELECT 1 FROM token_conversions WHERE user_id=? "
-            "AND status IN ('claimed','converting','queued','held') LIMIT 1",
-            (user_id,)).fetchone() is not None
 
 
 def token_withdraw_admin(actor):
@@ -1753,12 +1916,14 @@ async def _refetch_conversion_payment(sdk, payment_id):
         return None
 
 
-async def _recheck_conversion_destination(sdk, payment_id, interval, window):
-    """Re-evaluate conversion_destination_outcome against fresh payment
-    state until it is conclusive ('delivered'/'refunded') or the bounded
-    window expires; returns the freshest outcome seen ('unknown' when no
-    refetch ever succeeded). A crash mid-recheck leaves the claim
-    'converting' — unresolved and blocking, i.e. fail-closed."""
+async def _recheck_conversion_destination(sdk, payment_id, interval, window,
+                                          direction=None):
+    """Re-evaluate conversion_destination_outcome(direction=direction)
+    against fresh payment state until it is conclusive ('delivered'/
+    'refunded') or the bounded window expires; returns the freshest outcome
+    seen ('unknown' when no refetch ever succeeded). A crash mid-recheck
+    leaves the claim 'converting' — unresolved and blocking, i.e.
+    fail-closed."""
     import zap_tokens as zt
     outcome = 'unknown'
     interval_f = float(interval)
@@ -1768,7 +1933,7 @@ async def _recheck_conversion_destination(sdk, payment_id, interval, window):
         payment = await _refetch_conversion_payment(sdk, payment_id)
         if payment is None:
             continue
-        outcome = zt.conversion_destination_outcome(payment)
+        outcome = zt.conversion_destination_outcome(payment, direction=direction)
         if outcome in ('delivered', 'refunded'):
             break
     return outcome
@@ -1816,7 +1981,7 @@ async def _run_token_conversion(sdk, user_id, nonce, direction, usdb_base):
         token_conversion_finish(user_id, nonce, 'held', '')
         return 'held', estimate, None
     pid = str(getattr(payment, 'id', '') or '')
-    outcome = zt.conversion_destination_outcome(payment)
+    outcome = zt.conversion_destination_outcome(payment, direction=direction)
     if outcome not in ('delivered', 'refunded') and pid:
         # The send already happened exactly once; this is pure evidence
         # gathering — a slow AMM destination leg gets one bounded recheck
@@ -1824,7 +1989,7 @@ async def _run_token_conversion(sdk, user_id, nonce, direction, usdb_base):
         try:
             outcome = await _recheck_conversion_destination(
                 sdk, pid, CONV_DEST_RECHECK_INTERVAL_SECS,
-                CONV_DEST_RECHECK_WINDOW_SECS)
+                CONV_DEST_RECHECK_WINDOW_SECS, direction=direction)
         except Exception as e:
             logging.warning(f"token conversion {nonce} destination recheck error: {e}")
             outcome = 'unknown'
@@ -1927,6 +2092,134 @@ async def _auto_convert_token_deposit(user_id, payment):
                                f'do not retry; manual reconciliation needed')
     except Exception as e:
         logging.error(f"[{user_id}] token deposit auto-convert error: {e}")
+
+
+# ---------------------------------------------------------------------------
+# Held-conversion self-heal (owner: ZERO manual reconciliation). Evidence
+# gathering ONLY: the sweeper never sends — execute_conversion is
+# unreachable from here — and never relaxes the delivered+landing proof.
+
+async def _sweep_fetch_payment(sdk, payment_id):
+    """get_payment first, then an exact-id list_payments fallback (the
+    get_payment_by_id house pattern; exact match only — this is an id we
+    recorded ourselves). None whenever the payment cannot be read."""
+    payment = await _refetch_conversion_payment(sdk, payment_id)
+    if payment is not None:
+        return payment
+    try:
+        resp = await sdk.list_payments(request=ListPaymentsRequest())
+        for cand in (getattr(resp, 'payments', None) or []):
+            if str(getattr(cand, 'id', '') or '') == str(payment_id):
+                return cand
+    except Exception:
+        return None
+    return None
+
+
+async def _held_conversion_landed(sdk, direction, target_units):
+    """Poll-ONCE landing check for a held claim (the non-blocking twin of
+    _await_conversion_landing): the destination balance must still reflect
+    the quoted output at house 0.98 tolerance. No pre-send baseline exists
+    for a held row, so the quoted output itself is the bar — anything less
+    (e.g. already spent) simply fails closed and retries next sweep."""
+    import zap_tokens as zt
+    if not target_units or int(target_units) <= 0:
+        return False
+    try:
+        if direction == 'usdb_to_sats':
+            cur = await _sats_balance_of(sdk)
+        else:
+            cur = await zt.usdb_raw_balance(sdk)
+        return int(cur or 0) >= int(int(target_units) * 0.98)
+    except Exception:
+        return False
+
+
+async def _notify_auto_converted(user_id, direction, usdb_base, estimate):
+    """Sweeper success notice — reuses the interactive swap path's
+    tok_swap_converted wording («✅ تبدیل انجام شد»); no new i18n key."""
+    est = estimate or {}
+    if direction == 'sats_to_usdb':
+        src = f"{int(est.get('amount_in') or 0):,} {t(user_id, 'sats_unit')}"
+        dst = _fmt_wd_est(int(est.get('amount_out') or usdb_base or 0) / 1_000_000) + ' USDB'
+    else:
+        src = _fmt_wd_est(int(usdb_base or 0) / 1_000_000) + ' USDB'
+        dst = f"{int(est.get('amount_out') or 0):,} {t(user_id, 'sats_unit')}"
+    await client.send_message(user_id, t(user_id, "tok_swap_converted",
+                                         src=src, dst=dst))
+
+
+async def _sweep_held_token_conversions():
+    """Self-heal held conversion claims — no human in the loop.
+
+    One evidence-only pass over every token_conversions row with
+    status='held' and a known send payment id (details.send_payment_id,
+    else the payment_id column): refetch the payment, apply the
+    direction-aware destination rule (zt.conversion_destination_outcome
+    with the row's direction — the RECEIVE+TOKEN(USDB)+AMM-COMPLETED
+    settlement shape counts for sats_to_usdb), and require ONE
+    non-blocking landing poll. Only COMPLETED AMM delivery PLUS observed
+    destination balance clears 'held'→'converted', atomically
+    (rowcount-guarded UPDATE) with a token_conversions_audit row
+    (actor=0, outcome='auto_converted') and the user's success notice.
+    Anything weaker — fetch error, weak evidence, landing unproven, empty
+    payment id — stays held and is simply retried on the next sweep."""
+    import sqlite3
+    import zap_tokens as zt
+    try:
+        with sqlite3.connect(DB_PATH, timeout=10) as conn:
+            rows = conn.execute(
+                "SELECT nonce, user_id, direction, usdb_base, payment_id, details "
+                "FROM token_conversions WHERE status='held' ORDER BY rowid").fetchall()
+    except sqlite3.OperationalError:
+        return   # conversions table never created — nothing to sweep
+    for nonce, user_id, direction, usdb_base, src_pid, raw_details in rows:
+        try:
+            details = {}
+            try:
+                details = json.loads(raw_details or '{}')
+            except Exception:
+                details = {}
+            pid = str(details.get('send_payment_id') or src_pid or '')
+            if not pid:
+                continue    # nothing identifiable — hold stays (manual review)
+            estimate = details.get('estimate') or {}
+            target = int(estimate.get('amount_out') or 0) if direction == 'usdb_to_sats' \
+                else int(usdb_base or 0)
+            if target <= 0:
+                continue    # no quotable target — landing cannot be proven
+            sdk = await get_wallet(user_id)
+            try:
+                payment = await _sweep_fetch_payment(sdk, pid)
+                if payment is None:
+                    continue    # fetch failed — fail closed, next sweep retries
+                if zt.conversion_destination_outcome(
+                        payment, direction=direction) != 'delivered':
+                    continue    # evidence too weak — hold stays
+                if not await _held_conversion_landed(sdk, direction, target):
+                    continue    # destination balance does not prove landing
+            finally:
+                await close_wallet(sdk)
+            with sqlite3.connect(DB_PATH, timeout=10) as conn:
+                conn.execute('BEGIN IMMEDIATE')
+                updated = conn.execute(
+                    "UPDATE token_conversions SET status='converted', updated=? "
+                    "WHERE nonce=? AND user_id=? AND status='held'",
+                    (time_module.time(), nonce, user_id))
+                if not updated.rowcount:
+                    continue    # settled concurrently — never double-audit
+                conn.execute('CREATE TABLE IF NOT EXISTS token_conversions_audit ('
+                             'nonce TEXT NOT NULL, user_id INTEGER NOT NULL, '
+                             'actor INTEGER NOT NULL, outcome TEXT NOT NULL, '
+                             'payment_id TEXT NOT NULL, at REAL NOT NULL)')
+                conn.execute('INSERT INTO token_conversions_audit VALUES (?, ?, ?, ?, ?, ?)',
+                             (nonce, user_id, 0, 'auto_converted', pid, time_module.time()))
+            try:
+                await _notify_auto_converted(user_id, direction, usdb_base, estimate)
+            except Exception:
+                logging.warning(f'held-conversion sweep notice failed for {nonce}')
+        except Exception as e:
+            logging.warning(f'held-conversion sweep skipped {nonce}: {e}')
 
 
 # ---------------------------------------------------------------------------
@@ -2719,6 +3012,31 @@ def _duplicate_payment_error(err):
             and ('preimage request already exists' in s or 'paymenthash' in s))
 
 
+def _conclusive_send_error(err):
+    """Conclusive send rejection — nothing was sent (2026-11-21 23:37 incident).
+
+    A send raised 'Tree service error: insufficient funds': the network
+    rejects the request outright, so NOTHING was sent and the outcome is
+    NOT unknown — the caller must show a definitive failure WITH a reason
+    and release the duplicate-send gate instead of wedging it behind a
+    timer-only recheck. Returns the i18n reason KEY when the raised error
+    is a definitive rejection. Matches ONLY the insufficient-funds
+    signature (case-insensitive, robust to 'insufficient funds' and
+    'insufficient_funds'); any other error — timeouts, connection errors,
+    unknown tree errors — returns None and keeps the old unknown-outcome
+    recheck path. Do NOT widen this list: a wrong 'failed' verdict can
+    cause a double pay.
+    """
+    try:
+        s = str(err)
+    except Exception:
+        return None
+    s = s.lower()
+    if 'insufficient funds' in s or 'insufficient_funds' in s:
+        return 'reason_insufficient_funds'
+    return None
+
+
 # ==================== PAYMENT RECHECK (read-only outcome poller) ====================
 # Owner order (2026-11): a PENDING/unknown SDK send result must never be shown
 # to the user as 'payment_hold'. The message is edited to a neutral
@@ -2911,28 +3229,72 @@ async def _payment_gate_release_after(user_id, prepare_response):
 async def _payment_recheck_task(user_id, chat_id, message_id, payment_id,
                                 success_text, success_buttons=None, amount=None,
                                 fee=0, prepare_response=None, manage_gate=False,
-                                order_info=None):
+                                order_info=None, invoice=None):
     """Poll a PENDING/unknown send read-only and resolve the held message.
 
     Every PAYMENT_RECHECK_INTERVAL_SECS, up to PAYMENT_RECHECK_TOTAL_SECS:
     COMPLETED → the same success text/buttons the live path shows;
     FAILED → 'payment_failed'; still unknown after the window → ONE calm
-    'payment_still_processing' edit (payment ID shown) and the duplicate-send
-    gate stays set through the window. This task NEVER sends, retries or
-    refunds. A payment_id of None/'N/A' (raised send, no payment object) runs
+    still-processing edit ('payment_still_processing' with the payment ID
+    when a real one exists, else the ID-less 'payment_still_processing_noid'
+    — never a placeholder 'N/A' id) and the duplicate-send gate stays set
+    through the window. This task NEVER sends, retries or refunds. A
+    payment_id of None/'N/A' (raised send, no payment object) runs
     timer-only: scanning history to guess which payment is ours is not
     reliable enough to claim success — same reasoning as
     zap_tokens.find_withdrawal_payment — so it can only age out to the
     still-processing message; such a timer-only aging-out additionally
     schedules ONE bounded gate release (see _payment_gate_release_after) so
     the user is not gated out of paying forever.
+
+    invoice (SDK 0.28, read-only evidence per the standing payment-UX
+    rules): when callers have the BOLT11 string directly at hand it is
+    probed FIRST each cycle via fetch_lightning_send_status — the
+    authoritative Lightning send status for exactly that invoice, no
+    guessing. COMPLETED/FAILED resolve exactly like the poll branches;
+    None/PENDING or any probe error falls through to the existing
+    get_payment_by_id iteration. Callers without the string pass None and
+    behavior is identical to before.
     """
     loop = asyncio.get_running_loop()
     deadline = loop.time() + PAYMENT_RECHECK_TOTAL_SECS
     can_poll = isinstance(payment_id, str) and payment_id and payment_id != 'N/A'
     while loop.time() < deadline:
         await asyncio.sleep(PAYMENT_RECHECK_INTERVAL_SECS)
-        if loop.time() >= deadline or not can_poll:
+        if loop.time() >= deadline:
+            continue
+        if invoice:
+            # Read-only evidence only (standing payment-UX rules): this
+            # probe never sends, retries or refunds; any error is a WARNING
+            # and the poll below still runs.
+            try:
+                sdk = await get_wallet(user_id)
+                response = await sdk_read(
+                    sdk.fetch_lightning_send_status(
+                        request=FetchLightningSendStatusRequest(invoice=invoice)),
+                    f'fetch_lightning_send_status({user_id})')
+                status = getattr(response, 'status', None)
+                if status is PaymentStatus.COMPLETED:
+                    if isinstance(amount, int) and amount > 0:
+                        track_volume('out', amount + (fee or 0))
+                    await _safe_edit_message(chat_id, message_id, success_text,
+                                             buttons=success_buttons)
+                    await _payment_recheck_gate_cleanup(
+                        user_id, prepare_response, manage_gate, order_info,
+                        failed=False)
+                    return
+                if status is PaymentStatus.FAILED:
+                    await _safe_edit_message(chat_id, message_id,
+                                             t(user_id, 'payment_failed'),
+                                             buttons=None)
+                    await _payment_recheck_gate_cleanup(
+                        user_id, prepare_response, manage_gate, order_info,
+                        failed=True)
+                    return
+            except Exception as e:
+                logging.warning(
+                    f'lightning send status probe error user={user_id}: {e}')
+        if not can_poll:
             continue
         payment = None
         try:
@@ -2957,8 +3319,13 @@ async def _payment_recheck_task(user_id, chat_id, message_id, payment_id,
             await _payment_recheck_gate_cleanup(user_id, prepare_response,
                                                 manage_gate, order_info, failed=True)
             return
-    await _safe_edit_message(chat_id, message_id,
-                             t(user_id, 'payment_still_processing', payment_id=payment_id or 'N/A'),
+    if can_poll:
+        still_text = t(user_id, 'payment_still_processing', payment_id=payment_id)
+    else:
+        # No real payment id (raised send, no payment object): the ID-less
+        # variant — never render a placeholder 'N/A' as an id.
+        still_text = t(user_id, 'payment_still_processing_noid')
+    await _safe_edit_message(chat_id, message_id, still_text,
                              buttons=None)
     if manage_gate and prepare_response is not None and not can_poll:
         # Timer-only unknown (no payment object ever came back): keep the gate
@@ -2971,10 +3338,13 @@ async def _payment_recheck_task(user_id, chat_id, message_id, payment_id,
         task.add_done_callback(_PAYMENT_RECHECK_TASKS.discard)
 
 
-def _spawn_payment_recheck(**kwargs):
+def _spawn_payment_recheck(invoice=None, **kwargs):
     """Fire-and-forget the recheck; keep a hard reference so the task is
-    never garbage-collected mid-poll."""
-    task = asyncio.create_task(_payment_recheck_task(**kwargs))
+    never garbage-collected mid-poll. invoice (optional, SDK 0.28) is the
+    BOLT11 string when the caller has it — read-only evidence for the
+    recheck, nothing more."""
+    task = asyncio.create_task(
+        _payment_recheck_task(invoice=invoice, **kwargs))
     _PAYMENT_RECHECK_TASKS.add(task)
     task.add_done_callback(_PAYMENT_RECHECK_TASKS.discard)
     return task
@@ -3732,7 +4102,8 @@ async def create_invoice(user_id, amount_sats=None, description="Zap payment"):
             amount_sats=amount_sats,
             expiry_secs=None,
             payment_hash=None,  # Added in SDK v0.12.x
-            receiver_identity_public_key=None  # Required in newer SDK
+            receiver_identity_public_key=None,  # Required in newer SDK
+            preimage=None  # SDK 0.28.6 requires it
         )
         request = ReceivePaymentRequest(payment_method=payment_method)
         response = await sdk.receive_payment(request=request)
@@ -3916,6 +4287,22 @@ def _looks_like_payment_input(text):
     if not t:
         return False
     return any(rx.match(t) for rx in _PAYMENT_INPUT_REGEXES)
+
+
+_LIGHTNING_URI_PREFIX = 'lightning:'
+
+
+def _strip_lightning_uri(text):
+    """Return the bare payment input: drop a leading 'lightning:' URI prefix
+    (case-insensitive; surrounding whitespace trimmed).  The SDK's parse()
+    strips this prefix itself, but prepare_send_payment() decodes the raw
+    string and fails the bech32 checksum when the prefix is still there."""
+    if not text:
+        return text
+    t = text.strip()
+    if t[:10].lower() == _LIGHTNING_URI_PREFIX:
+        t = t[10:].strip()
+    return t
 
 
 def _format_fees(fees, user_id):
@@ -4239,19 +4626,25 @@ def get_main_buttons(user_id=None):
     """Get main menu buttons (translated per user)"""
     if user_id is None:
         user_id = 0
+    # UX proposal §2: four rows — [send | receive] [convert | P2P]
+    # [history | settings] [tools]. Convert still sits directly below the
+    # deposit/withdraw (send/receive) row (owner order 2026-11-20). The
+    # refresh button is gone: every «« menu» rebuilds the card through
+    # show_main_menu; its callback stays answered for keyboards already in
+    # users' chats.
     rows = [
         [Button.inline(t(user_id, "btn_send"), b"send"), Button.inline(t(user_id, "btn_receive"), b"receive")],
-        # owner order 2026-11-20: convert section sits directly below the
-        # deposit/withdraw (send/receive) row
         [Button.inline(t(user_id, "btn_convert"), b"convert")],
-        [Button.inline(t(user_id, "btn_history"), b"history"), Button.inline(t(user_id, "btn_refresh"), b"refresh")],
-        [Button.inline(t(user_id, "btn_settings"), b"settings"), Button.inline(t(user_id, "btn_tools"), b"more_tools")],
+        [Button.inline(t(user_id, "btn_history"), b"history"), Button.inline(t(user_id, "btn_settings"), b"settings")],
+        [Button.inline(t(user_id, "btn_tools"), b"more_tools")],
     ]
-    # P2P section (owner + test users only — hidden from everyone else)
+    # P2P section (owner + test users only — hidden from everyone else): its
+    # button joins the money row next to Convert, so the row holds Convert
+    # alone whenever P2P is hidden or unreadable.
     try:
-        row = zap_p2p.main_menu_button(user_id)
-        if row is not None:
-            rows.append([row])
+        button = zap_p2p.main_menu_button(user_id)
+        if button is not None:
+            rows[1].append(button)
     except Exception as p2p_err:
         logging.debug(f"p2p menu button skipped: {p2p_err}")
     return rows
@@ -4268,9 +4661,16 @@ async def show_main_menu(event, edit=False, loading_msg=None):
     balance = await get_balance(user_id)
     balance_display = await format_balance_with_fiat(balance, user_id)
     # Owner order 2026-11-20 (home card only): the fiat approximation sits
-    # on its own line under the sats figure — the send/receive screens keep
-    # the shared single-line form.
-    balance_display = balance_display.replace(' (', '\n(', 1)
+    # on its own line under the sats figure and both numeric values are
+    # bolded — «**1,824,380 sats**\n(**~309,107,260 IRT**)», parentheses
+    # plain. The send/receive screens keep the shared plain single-line
+    # form; the ** markup renders through the client's default markdown
+    # parse mode like every existing bold key.
+    if ' (' in balance_display:
+        sats_part, fiat_part = balance_display.split(' (', 1)
+        balance_display = f"**{sats_part}**\n(**{fiat_part[:-1]}**)"
+    else:
+        balance_display = f"**{balance_display}**"
 
     # Owner order 2026-11-20: the USDB dollar balance line sits right under
     # the sats balance; an unreadable read omits the line (never blocks).
@@ -4438,10 +4838,19 @@ async def show_transaction_history(event, user_id, page=0):
             # Extract description/memo from payment details
             description = ""
             if details:
+                memo = ""
                 if hasattr(details, 'description') and details.description:
-                    description = f" 💬 {details.description[:30]}..." if len(details.description) > 30 else f" 💬 {details.description}"
+                    memo = details.description
                 elif hasattr(details, 'memo') and details.memo:
-                    description = f" 💬 {details.memo[:30]}..." if len(details.memo) > 30 else f" 💬 {details.memo}"
+                    memo = details.memo
+                if memo:
+                    # v33 (security): the invoice text is written by whoever
+                    # created the invoice (zap text, a payee) — truncate first,
+                    # THEN escape, so the cut cannot split an escape pair and a
+                    # crafted memo injects no links/formatting into the row.
+                    memo = str(memo)
+                    shown = _md_escape(memo[:30] + ("..." if len(memo) > 30 else ""))
+                    description = f" 💬 {shown}"
 
             # Check if transaction has tx_id (or a cross-chain tx hash)
             tx_indicator = " 🔗" if (hasattr(details, 'tx_id') and details.tx_id) or tx_hash else ""
@@ -4494,7 +4903,7 @@ async def show_transaction_history(event, user_id, page=0):
 
     except Exception as error:
         await event.edit(
-            t(user_id, 'hist_error', error=error),
+            t(user_id, "err_internal_short"),
             buttons=_row_back_menu(user_id)
         )
         logging.error(f"Transaction history error: {error}")
@@ -4613,6 +5022,9 @@ async def start_command(event):
         # Handle payment details deep link
         if param.startswith('dt_'):
             payment_id = param[3:].split(':', 1)[0]  # strip prefix + any ':N' tail
+            # v33 (security, item 10): SDK-backed payment lookup
+            if not await _rl_guard(event, user_id):
+                return
             payment = await get_payment_by_id(user_id, payment_id)
 
             if payment:
@@ -4644,6 +5056,10 @@ async def start_command(event):
                 await event.respond('⚠️ سفارش در دسترس نیست.')
             return
 
+    # v33 (security, item 10): the main menu reads the balance through the SDK
+    if not await _rl_guard(event, user_id):
+        return
+
     # Send loading message first for better UX
     loading_msg = await event.respond("⏳")
     await show_main_menu(event, loading_msg=loading_msg)
@@ -4665,6 +5081,10 @@ async def payment_details_command(event):
     # Telegram start-param limit is 64 chars — composite ids ('hash:0') get
     # truncated in deep links; the part before ':' is enough (partial match).
     payment_id = payment_id.split(':', 1)[0]
+
+    # v33 (security, item 10): SDK-backed payment lookup
+    if not await _rl_guard(event, user_id):
+        return
 
     # Get payment details
     payment = await get_payment_by_id(user_id, payment_id)
@@ -4730,6 +5150,12 @@ async def callback_handler(event):
     """Handle inline button callbacks"""
     user_id = event.sender_id
     data = event.data.decode()
+
+    # v33 (security, item 10): the read-only SDK lookups (balance / main menu,
+    # history, deposit addresses, fees, sync, buy link, contacts) are rate
+    # limited per user — a limited tap gets one toast and nothing is edited
+    if _rl_limited_callback(data) and not await _rl_guard(event, user_id):
+        return
 
     # Mark user as active on any interaction
     await mark_user_active(user_id)
@@ -5373,7 +5799,8 @@ async def callback_handler(event):
                                  buttons=[[Button.inline(t(user_id, "btn_back_tools"), b"more_tools")]],
                                  link_preview=False)
             except Exception as e:
-                await event.edit(t(user_id, "err_bare", error=e), buttons=[[Button.inline(t(user_id, "btn_back_tools"), b"more_tools")]])
+                logging.error(f"callback buy failed for {user_id}: {e}")
+                await event.edit(t(user_id, "err_internal_short"), buttons=[[Button.inline(t(user_id, "btn_back_tools"), b"more_tools")]])
             return
 
         if data == "fees":
@@ -5383,7 +5810,8 @@ async def callback_handler(event):
                 await event.edit(_format_fees(fees, user_id),
                                  buttons=[[Button.inline(t(user_id, "btn_back_tools"), b"more_tools")]])
             except Exception as e:
-                await event.edit(t(user_id, "err_bare", error=e), buttons=[[Button.inline(t(user_id, "btn_back_tools"), b"more_tools")]])
+                logging.error(f"callback fees failed for {user_id}: {e}")
+                await event.edit(t(user_id, "err_internal_short"), buttons=[[Button.inline(t(user_id, "btn_back_tools"), b"more_tools")]])
             return
 
         if data == "sync":
@@ -5394,7 +5822,8 @@ async def callback_handler(event):
                     t(user_id, "synced", balance=f"{getattr(info, 'balance_sats', 0):,}"),
                     buttons=[[Button.inline(t(user_id, "btn_back_tools"), b"more_tools")]])
             except Exception as e:
-                await event.edit(t(user_id, "err_bare", error=e), buttons=[[Button.inline(t(user_id, "btn_back_tools"), b"more_tools")]])
+                logging.error(f"callback sync failed for {user_id}: {e}")
+                await event.edit(t(user_id, "err_internal_short"), buttons=[[Button.inline(t(user_id, "btn_back_tools"), b"more_tools")]])
             return
 
         if data == "signmsg_help":
@@ -5413,7 +5842,8 @@ async def callback_handler(event):
                 await event.edit(t(user_id, "lnaddr_deleted"),
                                  buttons=[[Button.inline(t(user_id, "btn_back_settings"), b"settings")]])
             except Exception as e:
-                await event.edit(t(user_id, "err_bare", error=e), buttons=[[Button.inline(t(user_id, "btn_back_settings"), b"settings")]])
+                logging.error(f"callback del_lnaddress_confirm failed for {user_id}: {e}")
+                await event.edit(t(user_id, "err_internal_short"), buttons=[[Button.inline(t(user_id, "btn_back_settings"), b"settings")]])
             return
 
         if data.startswith("contactpay_"):
@@ -5642,7 +6072,8 @@ async def callback_handler(event):
                     out = t(user_id, "exit_export_done")
                 await event.edit(out, buttons=[[Button.inline(t(user_id, "btn_exit_menu"), b"emergency_exit")]])
             except Exception as e:
-                await event.edit(t(user_id, "err_bare", error=e), buttons=[[Button.inline(t(user_id, "btn_exit_menu"), b"emergency_exit")]])
+                logging.error(f"callback exit_export_state failed for {user_id}: {e}")
+                await event.edit(t(user_id, "err_internal_short"), buttons=[[Button.inline(t(user_id, "btn_exit_menu"), b"emergency_exit")]])
             return
 
         elif data == "exit_prepare":
@@ -5672,7 +6103,8 @@ async def callback_handler(event):
                         [Button.inline(t(user_id, "btn_back_settings"), b"settings")]
                     ])
             except Exception as e:
-                await event.edit(t(user_id, "err_bare", error=e), buttons=[[Button.inline(t(user_id, "btn_back_settings"), b"settings")]])
+                logging.error(f"callback webhook_list failed for {user_id}: {e}")
+                await event.edit(t(user_id, "err_internal_short"), buttons=[[Button.inline(t(user_id, "btn_back_settings"), b"settings")]])
             return
 
         elif data == "webhook_add":
@@ -5754,7 +6186,8 @@ async def callback_handler(event):
                     t(user_id, "conv_limits", resp=resp),
                     buttons=[[Button.inline(t(user_id, "btn_back_tools"), b"more_tools")]])
             except Exception as e:
-                await event.edit(t(user_id, "err_bare", error=e), buttons=[[Button.inline(t(user_id, "btn_back_tools"), b"more_tools")]])
+                logging.error(f"callback conversion_limits failed for {user_id}: {e}")
+                await event.edit(t(user_id, "err_internal_short"), buttons=[[Button.inline(t(user_id, "btn_back_tools"), b"more_tools")]])
             return
 
         elif data == "settings":
@@ -5779,9 +6212,9 @@ async def callback_handler(event):
                 f"{t(user_id, 'btn_private_mode')}: {private_status}\n"
                 f"{t(user_id, 'btn_language')}: {lang_name}",
                 buttons=[
-                    [Button.inline(t(user_id, "btn_backup_seed"), b"backup")],
+                    [Button.inline(t(user_id, "btn_backup_seed"), b"backup"), Button.inline(t(user_id, "btn_change_fiat"), b"change_fiat")],
                     [Button.inline(t(user_id, "btn_restore"), b"recovery"), Button.inline(t(user_id, "btn_deposits"), b"unclaimed_deposits")],
-                    [Button.inline(t(user_id, "btn_ln_address"), b"change_ln_address"), Button.inline(t(user_id, "btn_change_fiat"), b"change_fiat")],
+                    [Button.inline(t(user_id, "btn_ln_address"), b"change_ln_address")],
                     [Button.inline(password_btn_text, b"set_send_password"), Button.inline(private_btn_text, b"toggle_private_mode")],
                     [Button.inline(t(user_id, "btn_language"), b"language_menu"), Button.inline(t(user_id, "btn_help"), b"help")],
                     [Button.inline(t(user_id, "btn_back_menu"), b"back_to_menu")]
@@ -5846,7 +6279,8 @@ async def callback_handler(event):
                         ]
                     )
             except Exception as error:
-                await event.answer(t(user_id, "err_alert_line", error=str(error)), alert=True)
+                logging.error(f"callback change_ln_address failed for {user_id}: {error}")
+                await event.answer(t(user_id, "err_internal_short"), alert=True)
 
         elif data == "confirm_change_ln_address":
             user_steps[user_id] = "change_ln_address_input"
@@ -6044,7 +6478,7 @@ async def callback_handler(event):
 
             except Exception as e:
                 logging.error(f"Error listing unclaimed deposits: {e}")
-                await event.edit(t(user_id, "err_alert_line", error=e), buttons=[[Button.inline(t(user_id, "btn_back_settings"), b"settings")]])
+                await event.edit(t(user_id, "err_internal_short"), buttons=[[Button.inline(t(user_id, "btn_back_settings"), b"settings")]])
 
         elif data.startswith("ucl_") and not data.startswith("ucl_fee_") and not data.startswith("ucl_claim") and not data.startswith("ucl_refund"):
             # Show claim/refund options for a specific deposit by index
@@ -6076,7 +6510,7 @@ async def callback_handler(event):
                 )
             except Exception as e:
                 logging.error(f"Error showing deposit details: {e}")
-                await event.edit(t(user_id, "err_alert_line", error=str(e)), buttons=[[Button.inline(t(user_id, "btn_back"), b"unclaimed_deposits")]])
+                await event.edit(t(user_id, "err_internal_short"), buttons=[[Button.inline(t(user_id, "btn_back"), b"unclaimed_deposits")]])
 
         elif data == "ucl_claim":
             # Claim deposit to Lightning
@@ -6139,7 +6573,7 @@ async def callback_handler(event):
                     )
             except Exception as e:
                 logging.error(f"Error preparing claim: {e}")
-                await event.edit(t(user_id, "err_alert_line", error=str(e)), buttons=[[Button.inline(t(user_id, "btn_back"), b"unclaimed_deposits")]])
+                await event.edit(t(user_id, "err_internal_short"), buttons=[[Button.inline(t(user_id, "btn_back"), b"unclaimed_deposits")]])
 
         elif data == "ucl_refund":
             # Refund deposit to BTC address
@@ -6162,7 +6596,7 @@ async def callback_handler(event):
                 )
             except Exception as e:
                 logging.error(f"Error preparing refund: {e}")
-                await event.edit(t(user_id, "err_alert_line", error=str(e)), buttons=[[Button.inline(t(user_id, "btn_back"), b"unclaimed_deposits")]])
+                await event.edit(t(user_id, "err_internal_short"), buttons=[[Button.inline(t(user_id, "btn_back"), b"unclaimed_deposits")]])
 
         elif data.startswith("ucl_fee_"):
             await event.answer()
@@ -6323,7 +6757,8 @@ async def callback_handler(event):
                         [Button.inline(t(user_id, "btn_back"), b"receive")]
                     ])
             except Exception as error:
-                await event.edit(t(user_id, "err_bare", error=error), buttons=[[Button.inline(t(user_id, "btn_back"), b"receive")]])
+                logging.error(f"callback receive_lightning failed for {user_id}: {error}")
+                await event.edit(t(user_id, "err_internal_short"), buttons=[[Button.inline(t(user_id, "btn_back"), b"receive")]])
 
         elif data == "receive_onchain":
             await event.answer()
@@ -6359,8 +6794,9 @@ async def callback_handler(event):
                     ]
                 )
             except Exception as error:
+                logging.error(f"callback receive_onchain failed for {user_id}: {error}")
                 await event.edit(
-                    t(user_id, "err_bare", error=error),
+                    t(user_id, "err_internal_short"),
                     buttons=[[Button.inline(t(user_id, "btn_back"), b"receive")]]
                 )
 
@@ -6383,7 +6819,7 @@ async def callback_handler(event):
                 )
             except Exception as e:
                 logging.error(f"receive_exchange error: {e}")
-                await event.edit(t(user_id, "err_bare", error=e), buttons=[[Button.inline(t(user_id, "btn_back"), b"receive")]])
+                await event.edit(t(user_id, "err_internal_short"), buttons=[[Button.inline(t(user_id, "btn_back"), b"receive")]])
 
         elif data.startswith("rcv_coin_"):
             await event.answer()
@@ -6587,7 +7023,7 @@ async def callback_handler(event):
 
             except Exception as e:
                 logging.error(f"Error creating ff.io receive order: {e}")
-                await event.edit(t(user_id, "err_alert_line", error=e), buttons=[[Button.inline(t(user_id, "btn_back"), b"receive")]])
+                await event.edit(t(user_id, "err_internal_short"), buttons=[[Button.inline(t(user_id, "btn_back"), b"receive")]])
 
         # ==================== SEND EXCHANGE (ff.io) ====================
         elif data == "send_exchange":
@@ -6610,7 +7046,7 @@ async def callback_handler(event):
                 )
             except Exception as e:
                 logging.error(f"send_exchange error: {e}")
-                await event.edit(t(user_id, "alert_error", error=str(e)), buttons=[[Button.inline(t(user_id, "btn_back"), b"send")]])
+                await event.edit(t(user_id, "err_internal_short"), buttons=[[Button.inline(t(user_id, "btn_back"), b"send")]])
 
         elif data.startswith("snd_coin_"):
             await event.answer()
@@ -6808,6 +7244,10 @@ async def callback_handler(event):
                             'last_status': 'NEW',
                             'to_ccy': to_ccy,
                             'prepare_response': prepare_response,
+                            # the BOLT11 invoice the prepare was built from —
+                            # lets the pay recheck probe the authoritative
+                            # Lightning send status (SDK 0.28, read-only)
+                            'invoice': invoice,
                         }
 
                         # Log order to backup channel
@@ -6843,7 +7283,7 @@ async def callback_handler(event):
 
             except Exception as e:
                 logging.error(f"Error creating ff.io send order: {e}")
-                await event.edit(t(user_id, "err_alert_line", error=str(e)), buttons=[[Button.inline(t(user_id, "btn_back"), b"send")]])
+                await event.edit(t(user_id, "err_internal_short"), buttons=[[Button.inline(t(user_id, "btn_back"), b"send")]])
 
         elif data == "ffio_send_all":
             await event.answer()
@@ -6888,7 +7328,8 @@ async def callback_handler(event):
                     error_msg = price_result.get('msg', 'Unknown error') if price_result else 'API error'
                     await event.edit(t(user_id, "ff_quote_err", error=error_msg), buttons=[[Button.inline(t(user_id, "btn_back"), b"send_exchange")]])
             except Exception as e:
-                await event.edit(t(user_id, "err_alert_line", error=str(e)), buttons=[[Button.inline(t(user_id, "btn_back"), b"send_exchange")]])
+                logging.error(f"callback ffio_send_all failed for {user_id}: {e}")
+                await event.edit(t(user_id, "err_internal_short"), buttons=[[Button.inline(t(user_id, "btn_back"), b"send_exchange")]])
 
         elif data.startswith("ffio_pay_"):
             # Double-click prevention for ff.io payment
@@ -6963,7 +7404,8 @@ async def callback_handler(event):
                                     payment_id=getattr(payment, 'id', None),
                                     success_text=_ffio_success_text(order_id, order_info.get('to_ccy', '?'), user_id=user_id),
                                     success_buttons=_ffio_success_buttons(user_id, order_id),
-                                    order_info=order_info)
+                                    order_info=order_info,
+                                    invoice=order_info.get('invoice'))
                     else:
                         # send returned no payment object at all: same neutral
                         # handling, timer-only (nothing identifiable to poll)
@@ -6971,8 +7413,10 @@ async def callback_handler(event):
                         _spawn_payment_recheck(
                             user_id=user_id, chat_id=event.chat_id,
                             message_id=event.message_id, payment_id=None,
-                            success_text='', order_info=order_info)
+                            success_text='', order_info=order_info,
+                            invoice=order_info.get('invoice'))
                 except Exception as e:
+                    reason_key = _conclusive_send_error(e)
                     if _duplicate_payment_error(e):
                         # Conclusive duplicate (2026-11 incident): the network
                         # rejected the request outright — nothing new was sent.
@@ -6986,9 +7430,24 @@ async def callback_handler(event):
                             t(user_id, 'payment_duplicate_invoice'),
                             buttons=[[Button.inline(t(user_id, "btn_back_menu"), b"back_to_menu")]]
                         )
+                    elif order_info and reason_key:
+                        # Conclusive rejection (2026-11-21 insufficient-funds
+                        # incident): the send was refused outright — nothing
+                        # was sent. Reopen this order's pay button exactly like
+                        # the duplicate branch does and show the failure WITH
+                        # its reason; never spawn a recheck, send or refund.
+                        order_info['payment_processing'] = False
+                        logging.info(
+                            'conclusive send failure uid=%s reason=%s',
+                            user_id, reason_key)
+                        await event.edit(
+                            t(user_id, 'payment_failed_reason',
+                              reason=t(user_id, reason_key)),
+                            buttons=[[Button.inline(t(user_id, "btn_back_menu"), b"back_to_menu")]]
+                        )
                     else:
                         logging.error(f"Error paying ff.io order: {e}")
-                        await event.edit(t(user_id, "err_alert_line", error=e), buttons=[[Button.inline(t(user_id, "btn_back_menu"), b"back_to_menu")]])
+                        await event.edit(t(user_id, "err_internal_short"), buttons=[[Button.inline(t(user_id, "btn_back_menu"), b"back_to_menu")]])
 
         elif data.startswith("ffio_st_"):
             await event.answer(t(user_id, "ff_status_checking"))
@@ -7067,7 +7526,8 @@ async def callback_handler(event):
                     error_msg = result.get('msg', 'No data') if result else 'API error'
                     await event.answer(t(user_id, "alert_error", error=error_msg), alert=True)
             except Exception as e:
-                await event.answer(t(user_id, "alert_error", error=str(e)), alert=True)
+                logging.error(f"callback ffio order status failed for {user_id}: {e}")
+                await event.answer(t(user_id, "err_internal_short"), alert=True)
 
         elif data == "receive_add_memo":
             await event.answer()
@@ -7369,9 +7829,9 @@ async def callback_handler(event):
                 f"{t(user_id, 'btn_private_mode')}: {private_status}\n"
                 f"{t(user_id, 'btn_language')}: {lang_name}",
                 buttons=[
-                    [Button.inline(t(user_id, "btn_backup_seed"), b"backup")],
+                    [Button.inline(t(user_id, "btn_backup_seed"), b"backup"), Button.inline(t(user_id, "btn_change_fiat"), b"change_fiat")],
                     [Button.inline(t(user_id, "btn_restore"), b"recovery"), Button.inline(t(user_id, "btn_deposits"), b"unclaimed_deposits")],
-                    [Button.inline(t(user_id, "btn_ln_address"), b"change_ln_address"), Button.inline(t(user_id, "btn_change_fiat"), b"change_fiat")],
+                    [Button.inline(t(user_id, "btn_ln_address"), b"change_ln_address")],
                     [Button.inline(password_btn_text, b"set_send_password"), Button.inline(private_btn_text, b"toggle_private_mode")],
                     [Button.inline(t(user_id, "btn_language"), b"language_menu")],
                     [Button.inline(t(user_id, "btn_back_menu"), b"back_to_menu")]
@@ -7697,7 +8157,11 @@ async def callback_handler(event):
                                         else:
                                             sender = await client.get_entity(user_id)
                                             sender_name = f"@{sender.username}" if sender.username else sender.first_name
-                                            sender_info = sender_name
+                                            # v33 (security): the tipper's name is rendered in the RECIPIENT's
+                                            # "payment received" message (default Markdown): a raw handle only
+                                            # when it really is one, the display name escaped
+                                            sender_info = (sender_name if _zap_handle(sender.username)
+                                                           else _md_escape_full(sender_name))
 
                                         # Store sender info for event listener BEFORE payment
                                         with pending_sender_info_lock:
@@ -7738,7 +8202,12 @@ async def callback_handler(event):
                                     success_buttons=_payment_success_buttons(user_id, payment_id),
                                     amount=amount if isinstance(amount, int) else None,
                                     fee=fee, prepare_response=prepare_response,
-                                    manage_gate=True)
+                                    manage_gate=True,
+                                    # bolt11 flows stashed the pasted invoice at
+                                    # flow start; onchain/lnurl have none at
+                                    # hand → None, behavior identical to before
+                                    invoice=(user_data[user_id].get('invoice')
+                                             if payment_type == 'bolt11' else None))
                                 return
                             if is_success:
                                 # Track outgoing volume
@@ -7772,6 +8241,7 @@ async def callback_handler(event):
                             del user_steps[user_id]
 
                     except Exception as error:
+                        reason_key = _conclusive_send_error(error)
                         if send_started and _duplicate_payment_error(error):
                             # Conclusive duplicate (2026-11 incident): the network
                             # rejected the request outright — this payment hash was
@@ -7788,6 +8258,23 @@ async def callback_handler(event):
                                 t(user_id, 'payment_duplicate_invoice'),
                                 buttons=[[Button.inline(t(user_id, "btn_back_menu"), b"back_to_menu")]]
                             )
+                        elif send_started and reason_key:
+                            # Conclusive rejection (2026-11-21 insufficient-funds
+                            # incident): the send was refused outright — nothing
+                            # was sent and the outcome is NOT unknown. Show the
+                            # failure WITH its reason and release the gate exactly
+                            # like the duplicate branch; never spawn a recheck, a
+                            # send or a refund here.
+                            if user_id in user_data:
+                                user_data[user_id]['payment_processing'] = False
+                            logging.info(
+                                'conclusive send failure uid=%s reason=%s',
+                                user_id, reason_key)
+                            await event.edit(
+                                t(user_id, 'payment_failed_reason',
+                                  reason=t(user_id, reason_key)),
+                                buttons=[[Button.inline(t(user_id, "btn_back_menu"), b"back_to_menu")]]
+                            )
                         elif send_started:
                             # Submission may have succeeded; do not reopen this callback.
                             # No payment object came back, so the recheck runs timer-only
@@ -7799,7 +8286,9 @@ async def callback_handler(event):
                                 user_id=user_id, chat_id=event.chat_id,
                                 message_id=event.message_id, payment_id=None,
                                 success_text='', prepare_response=prepare_response,
-                                manage_gate=True)
+                                manage_gate=True,
+                                invoice=(user_data.get(user_id, {}).get('invoice')
+                                         if payment_type == 'bolt11' else None))
                         else:
                             if user_id in user_data:
                                 user_data[user_id]['payment_processing'] = False
@@ -7929,7 +8418,8 @@ async def callback_handler(event):
                         ]
                     )
                 except Exception as e:
-                    await event.edit(t(user_id, "err_alert_line", error=e), buttons=[[Button.inline(t(user_id, "btn_back_menu"), b"back_to_menu")]])
+                    logging.error(f"callback send_quick_ failed for {user_id}: {e}")
+                    await event.edit(t(user_id, "err_internal_short"), buttons=[[Button.inline(t(user_id, "btn_back_menu"), b"back_to_menu")]])
             elif payment_type == 'onchain':
                 # Onchain: need fee speed selection (same as typed-amount flow)
                 try:
@@ -7956,7 +8446,8 @@ async def callback_handler(event):
                         ]
                     )
                 except Exception as e:
-                    await event.edit(t(user_id, "err_bare", error=e), buttons=[[Button.inline(t(user_id, "btn_back_menu"), b"back_to_menu")]])
+                    logging.error(f"callback send_quick_ failed for {user_id}: {e}")
+                    await event.edit(t(user_id, "err_internal_short"), buttons=[[Button.inline(t(user_id, "btn_back_menu"), b"back_to_menu")]])
             else:
                 # Regular invoice payment
                 user_steps[user_id] = "send_confirm"
@@ -8152,8 +8643,9 @@ async def callback_handler(event):
                                 del user_steps[user_id]
 
                 except Exception as error:
+                    logging.error(f"callback send_withdraw_all failed for {user_id}: {error}")
                     await event.edit(
-                        t(user_id, "err_alert_line", error=str(error)),
+                        t(user_id, "err_internal_short"),
                         buttons=_row_back_menu(user_id)
                     )
 
@@ -8208,7 +8700,8 @@ async def callback_handler(event):
                         ]
                     )
                 except Exception as error:
-                    await event.answer(t(user_id, "err_alert_line", error=str(error)))
+                    logging.error(f"callback onchain_speed_*_all failed for {user_id}: {error}")
+                    await event.answer(t(user_id, "err_internal_short"))
 
         # Zap cancel handler
         elif data.startswith("zap_cancel_"):
@@ -8292,7 +8785,7 @@ async def callback_handler(event):
 
     except Exception as error:
         logging.error(f"Callback error: {error}")
-        await event.answer(t(user_id, "err_alert_line", error=str(error)))
+        await event.answer(t(user_id, "err_internal_short"))
 
 
 async def parse_amount_input(text, usd_rate=None):
@@ -8369,7 +8862,8 @@ async def _step_webhook_url(event, user_id, text):
         await event.respond(
             t(user_id, "wh_registered", wid=wid, secret=secret))
     except Exception as e:
-        await event.respond(t(user_id, "err_bare", error=str(e)))
+        logging.error(f"webhook register failed for {user_id}: {e}")
+        await event.respond(t(user_id, "err_internal_short"))
 
 
 async def _step_webhook_del(event, user_id, text):
@@ -8390,7 +8884,8 @@ async def _step_webhook_del(event, user_id, text):
         await sdk.unregister_webhook(UnregisterWebhookRequest(webhook_id=wid))
         await event.respond(t(user_id, "wh_removed"))
     except Exception as e:
-        await event.respond(t(user_id, "err_bare", error=str(e)))
+        logging.error(f"webhook delete failed for {user_id}: {e}")
+        await event.respond(t(user_id, "err_internal_short"))
 
 
 @client.on(events.NewMessage(func=lambda e: e.is_private and not (e.text or '').startswith('/')))
@@ -8480,7 +8975,10 @@ async def message_handler(event):
             user_steps[user_id] = "send_invoice"
             current_step = "send_invoice"
         else:
-            await show_main_menu(event)
+            # v33 (security, item 10): the main menu reads the balance through
+            # the SDK — rate limited per user
+            if await _rl_guard(event, user_id):
+                await show_main_menu(event)
             return
 
     try:
@@ -8817,7 +9315,8 @@ async def message_handler(event):
                         user_id=user_id, chat_id=user_id, message_id=hold_msg.id,
                         payment_id=getattr(payment, 'id', None),
                         success_text=_donation_success_text(amount_display, fee_display, user_id=user_id),
-                        success_buttons=[[Button.inline(t(user_id, "btn_back_menu"), b"back_to_menu")]])
+                        success_buttons=[[Button.inline(t(user_id, "btn_back_menu"), b"back_to_menu")]],
+                        invoice=donate_invoice)
                     return
 
                 try:
@@ -9496,7 +9995,7 @@ async def message_handler(event):
                                                 [Button.inline(t(user_id, "btn_back_menu"), b"back_to_menu")]])
             except Exception as e:
                 logging.error(f"token_dep_amount: {e}")
-                await event.respond(t(user_id, "err_generic", error=str(e)),
+                await event.respond(t(user_id, "err_internal_short"),
                                     buttons=[[Button.inline(t(user_id, "btn_cancel"), b"back_to_menu")]])
             return
 
@@ -9556,7 +10055,7 @@ async def message_handler(event):
                               Button.inline(t(user_id, "btn_cancel"), b"back_to_menu")]])
             except Exception as e:
                 logging.error(f"token_wd_address: {e}")
-                await event.respond(t(user_id, "err_generic", error=str(e)),
+                await event.respond(t(user_id, "err_internal_short"),
                                     buttons=[[Button.inline(t(user_id, "btn_cancel"), b"back_to_menu")]])
             return
 
@@ -9903,7 +10402,14 @@ async def message_handler(event):
                     _min = int(_j.get('minSendable', 1000)) // MSAT_PER_SAT
                     _max = int(_j.get('maxSendable', 1000000000)) // MSAT_PER_SAT
                     if sats < _min or sats > _max:
-                        raise Exception(f"amount must be {_min:,}-{_max:,} sats for {dest}")
+                        # The receiver's LNURL service caps the amount: the same
+                        # localized range message as the single-send flow. (This
+                        # used to be `raise Exception("amount must be …")`, shown
+                        # raw in English through batch_prep_err.)
+                        await event.respond(
+                            t(user_id, "send_amount_range", min_sats=_min, max_sats=_max),
+                            buttons=[[Button.inline(t(user_id, "btn_cancel"), b"more_tools")]])
+                        return
                     _det = LnurlPayRequestDetails(
                         callback=_j.get('callback'),
                         min_sendable=int(_j.get('minSendable', 1000)),
@@ -10348,7 +10854,8 @@ async def message_handler(event):
                         await event.reply(t(user_id, "ff_quote_err_short", error=error_msg), buttons=[[Button.inline(t(user_id, "btn_back"), b"send_exchange")]])
                         user_steps.pop(user_id, None)
                 except Exception as e:
-                    await event.reply(t(user_id, "err_alert_line", error=str(e)), buttons=[[Button.inline(t(user_id, "btn_back"), b"send_exchange")]])
+                    logging.error(f"step ffio_send_amount failed for {user_id}: {e}")
+                    await event.reply(t(user_id, "err_internal_short"), buttons=[[Button.inline(t(user_id, "btn_back"), b"send_exchange")]])
                     user_steps.pop(user_id, None)
             except ValueError:
                 await event.reply(t(user_id, "ff_invalid_amount_unit"))
@@ -10394,7 +10901,8 @@ async def message_handler(event):
                     ]
                 )
             except Exception as error:
-                await event.respond(t(user_id, "err_bare", error=str(error)))
+                logging.error(f"step receive_memo failed for {user_id}: {error}")
+                await event.respond(t(user_id, "err_internal_short"))
 
         # Receive amount input (with memo)
         elif current_step == "receive_amount":
@@ -10434,7 +10942,8 @@ async def message_handler(event):
                     buttons=[[Button.inline(t(user_id, "btn_back_menu"), b"back_to_menu")]]
                 )
             except Exception as error:
-                await event.respond(t(user_id, "err_alert_line", error=str(error)))
+                logging.error(f"step receive_amount failed for {user_id}: {error}")
+                await event.respond(t(user_id, "err_internal_short"))
 
         # Receive amount input (without memo)
         elif current_step == "receive_amount_no_memo":
@@ -10489,7 +10998,8 @@ async def message_handler(event):
                     ]
                 )
             except Exception as error:
-                await event.respond(t(user_id, "err_bare", error=str(error)))
+                logging.error(f"step receive_amount_no_memo failed for {user_id}: {error}")
+                await event.respond(t(user_id, "err_internal_short"))
 
         # ==================== SEND: Parse Invoice ====================
         elif current_step == "send_invoice":
@@ -10502,6 +11012,13 @@ async def message_handler(event):
             # flow B's paste and the confirm re-sent A's hash).
             async with user_lock(user_id):
                 _reset_send_flow_state(user_id)
+            # 2026-11-26 bech32-checksum incident: a pasted Lightning URI
+            # ("lightning:lnbc…") PASSES the SDK's parse() — it strips the
+            # prefix — but prepare_send_payment() decodes the RAW string and
+            # fails with 'Invalid bech32: invalid checksum'. Normalize once,
+            # here at the intake, so every downstream consumer (invoice_text,
+            # user_data['invoice'], prepare, recheck) sees the bare invoice.
+            text = _strip_lightning_uri(text)
             try:
                 # Check if it's a username (starts with @)
                 processing_msg = None
@@ -10879,7 +11396,7 @@ async def message_handler(event):
     except Exception as error:
         logging.error(f"Message handler error: {error}")
         await event.respond(
-            t(user_id, "err_alert_line", error=str(error)),
+            t(user_id, "err_internal_short"),
             buttons=[[Button.inline(t(user_id, "btn_back_menu"), b"back_to_menu")]]
         )
         if user_id in user_steps:
@@ -11006,18 +11523,23 @@ async def token_audit_handler(event):
 @client.on(events.NewMessage(func=lambda e: e.is_private, pattern=r'/fees'))
 async def fees_handler(event):
     """Show recommended on-chain network fees."""
+    if not await _rl_guard(event, event.sender_id):
+        return
     try:
         await event.respond(t(event.sender_id, "fees_loading"))
         fees = await get_recommended_fees(event.sender_id)
         await event.respond(_format_fees(fees, event.sender_id),
                             buttons=[[Button.inline(t(event.sender_id, "btn_back_menu"), b"back_to_menu")]])
     except Exception as e:
-        await event.respond(t(event.sender_id, "fees_failed", error=str(e)))
+        logging.error(f"/fees failed for {event.sender_id}: {e}")
+        await event.respond(t(event.sender_id, "err_internal_short"))
 
 
 @client.on(events.NewMessage(func=lambda e: e.is_private, pattern=r'/sync'))
 async def sync_handler(event):
     """Force a wallet sync."""
+    if not await _rl_guard(event, event.sender_id):
+        return
     try:
         await event.respond(t(event.sender_id, "syncing_wallet"))
         info = await sync_user_wallet(event.sender_id)
@@ -11026,12 +11548,15 @@ async def sync_handler(event):
               balance=f"{getattr(info, 'balance_sats', 0):,}"),
             buttons=[[Button.inline(t(event.sender_id, "btn_back_menu"), b"back_to_menu")]])
     except Exception as e:
-        await event.respond(t(event.sender_id, "sync_failed", error=str(e)))
+        logging.error(f"/sync failed for {event.sender_id}: {e}")
+        await event.respond(t(event.sender_id, "err_internal_short"))
 
 
 @client.on(events.NewMessage(func=lambda e: e.is_private, pattern=r'/signmsg(?:\s+(.+))?'))
 async def signmsg_handler(event):
     """Sign a message to prove wallet ownership. Usage: /signmsg <message>"""
+    if not await _rl_guard(event, event.sender_id):
+        return
     try:
         message = (event.pattern_match.group(1) or '').strip()
         if not message:
@@ -11044,12 +11569,15 @@ async def signmsg_handler(event):
               pubkey=resp.pubkey, sig=resp.signature),
             buttons=[[Button.inline(t(event.sender_id, "btn_back_menu"), b"back_to_menu")]])
     except Exception as e:
-        await event.respond(t(event.sender_id, "signmsg_failed", error=str(e)))
+        logging.error(f"/signmsg failed for {event.sender_id}: {e}")
+        await event.respond(t(event.sender_id, "err_internal_short"))
 
 
 @client.on(events.NewMessage(func=lambda e: e.is_private, pattern=r'/verifymsg\s+(\S+)\s+(\S+)\s+(.+)'))
 async def verifymsg_handler(event):
     """Verify a signed message. Usage: /verifymsg <pubkey> <signature> <message>"""
+    if not await _rl_guard(event, event.sender_id):
+        return
     try:
         pubkey = event.pattern_match.group(1)
         signature = event.pattern_match.group(2)
@@ -11062,12 +11590,15 @@ async def verifymsg_handler(event):
               msg=message, pubkey=pubkey),
             buttons=[[Button.inline(t(event.sender_id, "btn_back_menu"), b"back_to_menu")]])
     except Exception as e:
-        await event.respond(t(event.sender_id, "verify_failed", error=str(e)))
+        logging.error(f"/verifymsg failed for {event.sender_id}: {e}")
+        await event.respond(t(event.sender_id, "err_internal_short"))
 
 
 @client.on(events.NewMessage(func=lambda e: e.is_private, pattern=r'/buy'))
 async def buy_handler(event):
     """Get a Buy Bitcoin on-ramp link."""
+    if not await _rl_guard(event, event.sender_id):
+        return
     try:
         url = await buy_bitcoin_url(event.sender_id)
         await event.respond(
@@ -11075,18 +11606,23 @@ async def buy_handler(event):
             buttons=[[Button.inline(t(event.sender_id, "btn_back_menu"), b"back_to_menu")]],
             link_preview=False)
     except Exception as e:
-        await event.respond(t(event.sender_id, "buy_failed", error=str(e)))
+        logging.error(f"/buy failed for {event.sender_id}: {e}")
+        await event.respond(t(event.sender_id, "err_internal_short"))
 
 
 @client.on(events.NewMessage(func=lambda e: e.is_private, pattern=r'/contacts'))
 async def contacts_handler(event):
     """List saved contacts."""
+    if not await _rl_guard(event, event.sender_id):
+        return
     await show_contacts(event, edit=False)
 
 
 @client.on(events.NewMessage(func=lambda e: e.is_private, pattern=r'/addcontact\s+(\S+)\s+(\S+)'))
 async def add_contact_handler(event):
     """Add a contact: /addcontact <name> <address-or-invoice>"""
+    if not await _rl_guard(event, event.sender_id):
+        return
     try:
         name = event.pattern_match.group(1).strip()
         identifier = event.pattern_match.group(2).strip()
@@ -11100,7 +11636,8 @@ async def add_contact_handler(event):
             buttons=[[Button.inline(t(event.sender_id, "btn_view_contacts"), b"contacts")],
                      [Button.inline(t(event.sender_id, "btn_back_menu"), b"back_to_menu")]])
     except Exception as e:
-        await event.respond(t(event.sender_id, "contact_add_failed", error=str(e)))
+        logging.error(f"/addcontact failed for {event.sender_id}: {e}")
+        await event.respond(t(event.sender_id, "err_internal_short"))
 
 
 @client.on(events.NewMessage(pattern=r'(?i)/zap_balance(?:@\w+)?\b'))
@@ -11115,6 +11652,9 @@ async def balance_handler(event):
 
     # For anonymous senders, show balance directly as text (no button)
     if is_anonymous:
+        # v33 (security, item 10): balance read through the SDK
+        if not await _rl_guard(event, user_id):
+            return
         await init(user_id)
         balance = await get_balance(user_id)
         balance_display = await format_balance_with_usd(balance, user_id)
@@ -11144,7 +11684,14 @@ async def balance_handler(event):
 
 @client.on(events.NewMessage(pattern=r'(?i)/debug(?:@\w+)?\b'))
 async def debug_handler(event):
-    """Show bot statistics with volume tracking"""
+    """Show bot statistics with volume tracking (owner / P2P admins only)."""
+    # v33 security: the user count and the volumes are operator data — the
+    # command is reachable in any chat by anyone. Same gate as the P2P admin
+    # panel (owner via DONATE_USER_ID, or added as a P2P admin); everybody
+    # else gets no reply and not even the stats are computed.
+    if not zap_p2p.is_p2p_admin(event.sender_id):
+        logging.warning(f"/debug denied for sender {event.sender_id} in chat {event.chat_id}")
+        return
     users = db.get('users')
     total_users = len(users) if users else 0
 
@@ -11282,6 +11829,18 @@ async def add_zap_reaction(chat_id, message_id):
         return False
 
 
+def _zap_handle(name):
+    """v33 (security): `name` when it really is a Telegram username — ASCII
+    letters/digits separated by single underscores — else None. Only such a
+    handle is rendered raw (@name): it contains no Telethon Markdown delimiter
+    ('**', '__', '~~', '`') and no whitespace. Escaping a handle instead would
+    print visible backslashes inside every valid handle with an underscore
+    (Telethon never un-escapes)."""
+    if isinstance(name, str) and re.fullmatch(r'[A-Za-z0-9]+(?:_[A-Za-z0-9]+)*', name):
+        return name
+    return None
+
+
 async def _zap_mention(client, user, uid, plain=False):
     """v32 (zap display fix): best From/To mention for zap_announce/zap_success.
 
@@ -11320,13 +11879,23 @@ async def _zap_mention(client, user, uid, plain=False):
             primary = _primary_username(entity)
         except Exception:
             pass  # keep whatever the original entity still offers below
-    if username:
+    # v33 (security): a RENDERED @username is emitted as is only when it really
+    # is one (_zap_handle): Telethon's default Markdown parser has no escape
+    # processing, so a stray * [ ] ( ) ` ~ in the field would inject formatting
+    # or a [label](url) link, and '__' is its italic delimiter. Anything else
+    # falls through to the escaped first_name mention below. The invoice memo
+    # (plain=True) is never Markdown-rendered and keeps its pre-fix bytes.
+    if username and (plain or _zap_handle(username)):
         return f'@{username}'
-    if primary:
+    if primary and (plain or _zap_handle(primary)):
         return f'@{primary}'
     first_name = getattr(entity, 'first_name', None) if entity is not None else None
     if first_name and not plain:
-        return f'[{_md_escape(str(first_name))}](tg://user?id={uid})'
+        # v33 (security): the label is attacker-controlled display text inside
+        # the bot's own [..](tg://user?id=..) syntax — every Telegram Markdown
+        # delimiter (*_[]()~`>\) is neutralised (_md_escape_full), so the only
+        # link target in the message is the bot's own tg://user one
+        return f'[{_md_escape_full(str(first_name))}](tg://user?id={uid})'
     if not first_name and not plain:
         return f'#{uid}'
     return str(uid)
@@ -11466,7 +12035,11 @@ async def process_zap_full(zap_id, msg, event, sender_id, is_anonymous, amount_s
         if is_anonymous:
             sender_name = t(sender_id, "zap_anon_name")
             if event.sender and hasattr(event.sender, 'title') and event.sender.title:
-                sender_name = f"📢 {event.sender.title}"
+                # v33 (security): the channel title is owner-controlled free
+                # text rendered with the default Markdown parse mode. The invoice
+                # memo is never rendered and keeps the pre-fix (raw) bytes.
+                sender_memo_name = f"📢 {event.sender.title}"
+                sender_name = f"📢 {_md_escape_full(event.sender.title)}"
         else:
             if event.sender:
                 sender_name = await _zap_mention(client, event.sender, sender_id)
@@ -11688,8 +12261,17 @@ async def cleanup_pending_zaps():
 
 # ==================== BACKUP SERVICE ====================
 def _snapshot_sqlite(src_path, dest_path):
-    """Consistent online snapshot of a (possibly WAL) sqlite database."""
+    """Consistent online snapshot of a (possibly WAL) sqlite database.
+
+    v33 (security, item 12): the destination — a full copy of a wallet
+    database under a predictable /tmp name — is created by this process
+    EXCLUSIVELY (O_EXCL: a pre-placed file or symlink is never opened) and
+    owner-only (0600) from the first byte, before sqlite opens it. sqlite
+    gives the destination's journal the database file's own mode."""
     import sqlite3 as _sq
+    fd = os.open(dest_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    os.close(fd)
+    os.chmod(dest_path, 0o600)   # independent of the process umask
     src = _sq.connect(src_path)
     dst = _sq.connect(dest_path)
     try:
@@ -11713,34 +12295,47 @@ async def backup_to_telegram():
                 try:
                     # Create a copy of the database
                     backup_db_path = f'/tmp/db-bot-backup-{timestamp}.sqlite'
-                    # Consistent snapshot (includes WAL content)
-                    _snapshot_sqlite(DB_PATH, backup_db_path)
+                    try:
+                        # Consistent snapshot (includes WAL content)
+                        _snapshot_sqlite(DB_PATH, backup_db_path)
 
-                    await client.send_file(
-                        BACKUP_CHANNEL_ID,
-                        backup_db_path,
-                        caption=f"🗄️ **Database Backup**\n\n📅 {now.strftime('%Y-%m-%d %H:%M:%S')}\n📁 {DB_PATH}"
-                    )
+                        await client.send_file(
+                            BACKUP_CHANNEL_ID,
+                            backup_db_path,
+                            caption=f"🗄️ **Database Backup**\n\n📅 {now.strftime('%Y-%m-%d %H:%M:%S')}\n📁 {DB_PATH}"
+                        )
 
-                    # Clean up temp file
-                    os.remove(backup_db_path)
-                    logging.info(f"Database backup sent to channel")
+                        logging.info(f"Database backup sent to channel")
+                    finally:
+                        # v33 (security, item 12): the temp copy never outlives
+                        # the attempt — a failed upload must not leave it in /tmp
+                        try:
+                            os.remove(backup_db_path)
+                        except OSError:
+                            pass
                 except Exception as e:
                     logging.error(f"Database backup failed: {e}")
 
-            # P2P database (WAL-safe snapshot)
-            p2p_db = os.path.join(os.path.dirname(os.path.abspath(SOURCE_FILE_PATH)), 'p2p.db')
+            # P2P database (WAL-safe snapshot); v33: its path belongs to zap_p2p
+            # (data dir) — it is NOT the directory this source file lives in
+            p2p_db = zap_p2p.DB_PATH
             if os.path.exists(p2p_db):
                 try:
                     p2p_bak = f'/tmp/p2p-db-backup-{timestamp}.sqlite'
-                    _snapshot_sqlite(p2p_db, p2p_bak)
-                    await client.send_file(
-                        BACKUP_CHANNEL_ID,
-                        p2p_bak,
-                        caption=f"🤝 **P2P Database Backup**\n\n📅 {now.strftime('%Y-%m-%d %H:%M:%S')}\n📁 {p2p_db}"
-                    )
-                    os.remove(p2p_bak)
-                    logging.info("P2P database backup sent to channel")
+                    try:
+                        _snapshot_sqlite(p2p_db, p2p_bak)
+                        await client.send_file(
+                            BACKUP_CHANNEL_ID,
+                            p2p_bak,
+                            caption=f"🤝 **P2P Database Backup**\n\n📅 {now.strftime('%Y-%m-%d %H:%M:%S')}\n📁 {p2p_db}"
+                        )
+                        logging.info("P2P database backup sent to channel")
+                    finally:
+                        # v33 (security, item 12): see the wallet DB snapshot above
+                        try:
+                            os.remove(p2p_bak)
+                        except OSError:
+                            pass
                 except Exception as e:
                     logging.error(f"P2P database backup failed: {e}")
 
@@ -11775,6 +12370,11 @@ async def backup_to_telegram():
         except Exception as error:
             logging.error(f"Backup service error: {error}")
             await asyncio.sleep(300)  # Wait 5 minutes on error
+
+
+# v33: the startup data-dir guard (_startup_data_dir_guard) is defined and
+# called at the very TOP of this file — it must run before the module-level
+# storage below it is opened, so it cannot live here.
 
 
 if __name__ == "__main__":
@@ -11817,7 +12417,7 @@ if __name__ == "__main__":
     print(f"\nStarted at: {bot_start_time.strftime('%Y-%m-%d %H:%M:%S')}")
     print("\nNEW IN v30:")
     print("   - 🔒 Password hashing upgraded: bcrypt (was unsalted SHA-256)")
-    print("   - 🔒 Send-password brute-force lockout (5 tries -> 15 min)")
+    print("   - 🔒 Send-password brute-force lockout (5 tries -> 15 min, escalating to 24 h)")
     print("   - 🔒 Seed encryption KDF upgraded: PBKDF2-HMAC-SHA256 (600k iters)")
     print("   - 🔒 Bot token read from TELEGRAM_BOT_TOKEN env (runtime fallback)")
     print("   - 📒 Contacts / address book (/contacts, /addcontact, pay-from-list)")
@@ -11872,6 +12472,27 @@ if __name__ == "__main__":
                                    'manual reconciliation needed')
         except Exception as e:
             logging.error(f'batch orphan recovery failed: {e}')
+
+        # Held-conversion self-heal (owner: zero manual reconciliation):
+        # boot sweep now, then the same 60s sweeper cadence the P2P
+        # reconciliation loop below uses — no token-state sweep existed
+        # before (creview was manual-only), so the p2p sweeper's loop shape
+        # and interval are the tick being reused. Held rows are rare, so
+        # each pass is one cheap SELECT plus evidence-only wallet reads.
+        try:
+            await _sweep_held_token_conversions()
+        except Exception as e:
+            logging.error(f'held-conversion boot sweep failed: {e}')
+
+        async def _held_conversion_sweeper():
+            while True:
+                try:
+                    await asyncio.sleep(60)
+                    await _sweep_held_token_conversions()
+                except Exception as sweep_err:
+                    logging.error(f'held-conversion sweeper error: {sweep_err}')
+
+        asyncio.create_task(_held_conversion_sweeper())
 
         # P2P section boot: escrow wallet + listener + one-shot restart scan
         async def _p2p_sweeper():

@@ -34,7 +34,6 @@ USDB_TOKEN_ID = "btkn1xgrvjwey5ngcagvap2dzzvsy4uk8ua9x69k82dwvt5e7ef9drm9qztux87
 # so rendering is byte-identical and translating later is a pack-only edit.
 _TOKEN_ERR_KEYS = {
     "no_routes": "tok_no_routes",
-    "conversion not confirmed": "tok_conversion_unconfirmed",
     "invalid amount": "tok_invalid_amount",
     "route does not accept USDB": "tok_route_no_usdb",
     "unknown provider": "tok_unknown_provider",
@@ -220,6 +219,7 @@ async def make_deposit(sdk, asset_symbol: str, chain: str, amount_external_base:
             fee_mode=bss.CrossChainFeeMode.FEES_INCLUDED,
             max_slippage_bps=None,
             target_overpay_bps=None,
+            refund_address=None,                  # SDK 0.28: required arg, absent pre-0.28
         )
     )
     resp = await sdk.receive_payment(request=req)
@@ -284,39 +284,6 @@ async def parse_external_address(sdk, text: str):
         "contract": getattr(details, "contract_address", None),
         "chain_id": getattr(details, "chain_id", None),
     }
-
-
-async def convert_sats_to_usdb(sdk, usdb_base: int):
-    """Convert sats to USDB via a self-address spark send funded from bitcoin.
-
-    The SDK's FROM_BITCOIN conversion is not supported on cross-chain sends,
-    but IS supported on plain SPARK_ADDRESS sends — so we send the USDB to our
-    own spark address, funding it from sats. Blocks until the payment completes.
-    """
-    resp = await sdk.receive_payment(request=bss.ReceivePaymentRequest(
-        payment_method=bss.ReceivePaymentMethod.SPARK_ADDRESS()))
-    my_addr = resp.payment_request
-    req = bss.PrepareSendPaymentRequest(
-        payment_request=bss.PaymentRequest.INPUT(input=my_addr),
-        amount=usdb_base,
-        token_identifier=USDB_TOKEN_ID,
-        conversion_options=bss.ConversionOptions(
-            conversion_type=bss.ConversionType.FROM_BITCOIN()),
-        fee_policy=None,
-    )
-    prep = await sdk.prepare_send_payment(request=req)
-    pay_resp = await sdk.send_payment(
-        request=bss.SendPaymentRequest(prepare_response=prep, options=None))
-    payment = getattr(pay_resp, "payment", None)
-    status = str(getattr(payment, "status", ""))
-    # wait briefly for the self-credit to land
-    for _ in range(20):
-        if await usdb_raw_balance(sdk) >= usdb_base * 0.98:
-            return payment
-        await asyncio.sleep(1)
-    # item 7c: a FROM_BITCOIN self-send whose credit never landed is a
-    # failure, not a silent success
-    raise RuntimeError("conversion not confirmed")
 
 
 # ---------------------------------------------------------------------------
@@ -388,19 +355,45 @@ async def execute_conversion(sdk, prep):
     return getattr(resp, "payment", None)
 
 
-def conversion_destination_outcome(payment):
+def conversion_destination_outcome(payment, direction=None):
     """Destination-leg verdict of a self-address AMM conversion.
 
     PaymentStatus.COMPLETED is the SOURCE leg only: delivery requires the
     AMM conversion info itself COMPLETED (the caller must additionally
     observe the funds landing). REFUND_NEEDED is NOT a refund; a missing or
-    non-AMM conversion info stays unknown — never infer from absence."""
+    non-AMM conversion info stays unknown — never infer from absence.
+
+    direction='sats_to_usdb' additionally proves delivery from the SDK's
+    RECEIVE-shaped settlement: SDK 0.27.x surfaces the sats->USDB
+    destination leg as a COMPLETED RECEIVE payment whose PaymentDetails.TOKEN
+    carries the USDB metadata and the AMM conversion info itself COMPLETED
+    (the 2026-11 held-conversion incident shape; a SEND-only shape
+    assumption can never match it). direction='usdb_to_sats' proves it from
+    the mirror shape: SDK 0.28.6 surfaces the destination leg as a COMPLETED
+    RECEIVE payment (amount in sats, no metadata ticker) whose AMM
+    conversion info itself is COMPLETED — no metadata check here, the
+    amounts are sats. Callers without a direction keep the historical
+    SEND+AMM-only behavior."""
     try:
         ci = payment.details.conversion_info
-        if (payment.payment_type != bss.PaymentType.SEND
-                or not isinstance(ci, bss.ConversionInfo.AMM)):
+        if not isinstance(ci, bss.ConversionInfo.AMM):
             return "unknown"
         status = bss.ConversionStatus
+        if direction == "sats_to_usdb" and ci.status == status.COMPLETED:
+            details = payment.details
+            md = getattr(details, "metadata", None)
+            if (payment.status == bss.PaymentStatus.COMPLETED
+                    and payment.payment_type == bss.PaymentType.RECEIVE
+                    and isinstance(details, bss.PaymentDetails.TOKEN)
+                    and md is not None
+                    and (getattr(md, "ticker", "") or "") == "USDB"):
+                return "delivered"
+        if (direction == "usdb_to_sats" and ci.status == status.COMPLETED
+                and payment.payment_type == bss.PaymentType.RECEIVE
+                and payment.status == bss.PaymentStatus.COMPLETED):
+            return "delivered"
+        if payment.payment_type != bss.PaymentType.SEND:
+            return "unknown"
         if ci.status == status.COMPLETED:
             return "delivered" if payment.status == bss.PaymentStatus.COMPLETED else "unknown"
         if ci.status == status.PENDING:
@@ -419,24 +412,15 @@ def conversion_destination_outcome(payment):
 def conversion_review_evidence(payment, direction: str):
     """Manual-review destination evidence for a conversion send payment.
 
-    Same strictness as conversion_destination_outcome: a COMPLETED source
-    status alone never proves the destination leg. For sats_to_usdb the
-    destination leg IS the USDB token payment itself, so the payment's own
-    TOKEN details carrying the USDB metadata also count as delivery (the
-    2026-11 held-conversion incident shape). Returns 'delivered' only on
-    real destination evidence; anything else stays for manual review."""
+    Delegates to conversion_destination_outcome(direction=direction) so ONE
+    code path decides delivery: SEND+AMM for both directions, plus the
+    RECEIVE+TOKEN(USDB)+AMM-COMPLETED settlement shape for sats_to_usdb
+    (the 2026-11 held-conversion incident shape). Returns 'delivered' only
+    on real destination evidence; anything else stays for manual review."""
     try:
         if payment.status != bss.PaymentStatus.COMPLETED:
             return "not_completed"
-        outcome = conversion_destination_outcome(payment)
-        if direction == "sats_to_usdb":
-            details = getattr(payment, "details", None)
-            md = getattr(details, "metadata", None)
-            if (isinstance(details, bss.PaymentDetails.TOKEN)
-                    and md is not None
-                    and md.identifier == USDB_TOKEN_ID):
-                return "delivered"
-        return outcome
+        return conversion_destination_outcome(payment, direction=direction)
     except (AttributeError, TypeError, ValueError):
         pass
     return "unknown"

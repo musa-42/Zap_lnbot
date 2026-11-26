@@ -1,8 +1,8 @@
 """P2P exchange section for Zap_lnBot (public or P2P_TEST_USERS allowlist).
 
 Design (owner-approved v3):
-- Escrow: dedicated wallet, seed at /root/mzap/.p2p_escrow_seed (chmod 600),
-  storage ./.p2p_escrow. Seller locks sats+fee with a zero-fee internal spark
+- Escrow: dedicated wallet, seed at <data dir>/.p2p_escrow_seed (chmod 600),
+  storage <data dir>/.p2p_escrow. Seller locks sats+fee with a zero-fee internal spark
   send; release pays the buyer's in-bot wallet directly; fee (0.5%) sweeps to
   the owner (DONATE_USER_ID). All wallet plumbing reuses the bot's own
   get_wallet/prepare_payment/send_payment/create_invoice — no duplicate code.
@@ -20,6 +20,7 @@ Design (owner-approved v3):
 """
 
 import asyncio
+import functools
 import json
 import logging
 import os
@@ -32,6 +33,8 @@ from datetime import datetime
 from breez_sdk_spark import EventListener
 from html import escape as _h
 
+import zap_paths
+
 
 async def offloop(coro):
     """Run a slow wallet/escrow SDK coroutine on a worker-thread loop so
@@ -43,9 +46,10 @@ async def offloop(coro):
     finally:
         loop.close()
 
-DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'p2p.db')
-ESCROW_SEED_PATH = '/root/mzap/.p2p_escrow_seed'
-ESCROW_STORAGE_DIR = './.p2p_escrow'
+# v33: all three resolve from the single data dir (zap_paths); names unchanged
+DB_PATH = zap_paths.P2P_DB_PATH
+ESCROW_SEED_PATH = zap_paths.ESCROW_SEED_PATH
+ESCROW_STORAGE_DIR = zap_paths.ESCROW_STORAGE_DIR
 
 FEE_BPS = 50                      # 0.5% — seller pays
 LOCK_WAIT_SECS = 30 * 60          # taken, seller never locked -> back to market
@@ -70,6 +74,7 @@ _escrow = None
 _escrow_lock = asyncio.Lock()
 _last_panel = {}   # uid -> (chat_id, msg_id) last buttoned p2p panel
 P2P_LIST_CHANNEL = int(os.getenv('P2P_LIST_CHANNEL', '0') or 0)   # «Zap P2P list» public order channel (0 → listings disabled)
+P2P_CHANNEL_LINK = 'https://t.me/YourChannel'   # your channel's public link (or set P2P_CHANNEL_LINK in .env)
 _mem_wiz = {}       # in-process fallback
 _db_wiz_ready = False
 
@@ -188,7 +193,8 @@ CREATE TABLE IF NOT EXISTS banned (
 CREATE TABLE IF NOT EXISTS p2p_admins (
     uid INTEGER PRIMARY KEY, added_by INTEGER, at REAL);
 CREATE TABLE IF NOT EXISTS chat_msgs (
-    id INTEGER PRIMARY KEY AUTOINCREMENT, tid INTEGER, uid INTEGER, text TEXT, at REAL);
+    id INTEGER PRIMARY KEY AUTOINCREMENT, tid INTEGER, uid INTEGER, text TEXT, at REAL,
+    fwd INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS escrow_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT, payment_id TEXT UNIQUE,
     direction TEXT NOT NULL, amount TEXT NOT NULL, status TEXT NOT NULL,
@@ -250,6 +256,10 @@ CREATE TABLE IF NOT EXISTS channel_done (
                          ('lock_amount', 'INTEGER')):
             if col not in tcols:
                 db.execute(f'ALTER TABLE trades ADD COLUMN {col} {typ}')
+        # v33 security: forwarded-photo flag on stored trade-chat rows (additive)
+        ccols = {r[1] for r in db.execute('PRAGMA table_info(chat_msgs)').fetchall()}
+        if 'fwd' not in ccols:
+            db.execute('ALTER TABLE chat_msgs ADD COLUMN fwd INTEGER DEFAULT 0')
         # Old locking rows may have sent money before lock_sent existed.  The
         # version is explicit on creation, so a crash/restart cannot reclassify
         # a new trade as old; repeating this migration is harmless.
@@ -298,8 +308,8 @@ def set_agreed(uid):
 def _bot():
     """The RUNNING bot module.
 
-    The service executes zap_wallet_bot_v31.py as __main__; a plain
-    `import zap_wallet_bot_v31` here creates a SECOND module instance with
+    The service executes zap_wallet_bot_v33.py as __main__; a plain
+    `import zap_wallet_bot_v33` here creates a SECOND module instance with
     cipher_suite=None (seeds fail to decrypt → "invalid word count: 1") and an
     empty active_user_connections. Always resolve the live __main__ first.
     """
@@ -307,8 +317,8 @@ def _bot():
     m = sys.modules.get('__main__')
     if m is not None and hasattr(m, 'get_wallet'):
         return m
-    import zap_wallet_bot_v31
-    return zap_wallet_bot_v31
+    import zap_wallet_bot_v33
+    return zap_wallet_bot_v33
 
 
 def p2p_public():
@@ -467,194 +477,191 @@ TXT = {
   'trade_notice_fee_due': '✅ معامله #{id} تسویه شد — کارمزد {fee} {unit} برای دریافت آماده‌ست (پنل ادمین › کارمزدها)',
 
 
-  'home_title': '🤝 معاوضه ساتوشی',
-  'home_body': 'اینجا می‌تونی ساتوشی‌هات رو مستقیم با آدم‌ها معاوضه کنی — بدون واسطه‌ی صرافی.\n\n🔑 چطوریه؟\n• فروشنده سفارش میده و ساتوشی‌هاش رو تو قفل ربات می‌ذاره\n• خریدار پول (تومان، دلار، هر روشی که توافق کردید) رو مستقیم به فروشنده می‌ده\n• فروشنده تأیید می‌کنه و ساتوشی‌ها آزاد می‌شن و میرن ولت خریدار\n\n🛡 اگه اختلاف پیش بیاد، ادمین وسط میاد و تصمیم می‌گیره.',
+  'home_title': '🤝 معامله ساتوشی',
+  'home_body': 'اینجا ساتوشی‌هات رو مستقیم با آدم‌ها معامله می‌کنی — بدون صرافی.\n\n🔑 چطوریه؟\n• فروشنده سفارش میده و ساتوشی‌هاش رو به امانت ربات می‌سپاره\n• خریدار پول رو مستقیم به فروشنده میده (هر روشی که توافق کنید)\n• فروشنده «پول رسید» می‌زنه و ساتوشی‌ها می‌ره ولت خریدار\n\n🛡 اگه به توافق نرسیدید، مدیر بررسی می‌کنه و تصمیم می‌گیره.',
   'home_fee': '💸 کارمزد: فقط ۰.۵٪ — از فروشنده کسر می‌شه',
   'tos_title': '🤝 توافق‌نامه و شرایط استفاده',
-  'tos_body': 'قبل از استفاده از این بخش، این شرایط رو بخون و بپذیر:\n\n1️⃣ معاوضه بین تو و طرف مقابلته. ربات فقط نگه‌دارنده‌ی ساتوشی‌هاست و ضامن قیمت نیست.\n\n2️⃣ خریدار موظفه قبل از واریز، قیمت و بهای این معامله رو خودش دستی بررسی و مقایسه کنه. ربات هیچ نقشی در تعیین قیمت نداره و قیمت ممکنه با بازار فرق داشته باشه.\n\n3️⃣ پرداخت پولی (فیات یا هر روش دیگه) بین خودتونه؛ ربات اون رو تأیید یا تضمین نمی‌کنه.\n\n4️⃣ ساتوشی‌ها تا وقتی فروشنده «دریافت کردم» نزده، تو قفل ربات می‌مونه.\n\n5️⃣ تو اختلاف، تصمیم نهایی با ادمینه.\n\n6️⃣ برای هر معاوضه‌ی موفق ۰.۵٪ کارمزد از فروشنده کسر می‌شه.',
-  'market_hint': 'بین سفارش‌ها بگرد 👇 — با ⬅️ ➡️ جلو و عقب برو. سفارش طرف مقابل رو که برداری، معامله شروع می‌شه.',
-  'guide_text': '❓ راهنمای معاوضه P2P\n\n📌 می‌خوای بفروشی؟\n1️⃣ «سفارش جدید» رو بزن و مقدار، قیمت و مهلت رو مشخص کن\n2️⃣ خریدار سفارشت رو برداره، ساتوشی + کارمزد ۰.۵٪ رو قفل کن\n3️⃣ خریدار پول رو بهت می‌رسونه و «واریز کردم» می‌زنه\n4️⃣ پول رو که دیدی، «دریافت کردم» بزن — ساتوشی‌ها میرن ولت خریدار\n\n📌 می‌خوای بخری؟\n1️⃣ تو بازار یه سفارش فروش بردار\n2️⃣ فروشنده قفل کرد؟ شماره حسابش رو ازش بگیر و واریز کن\n3️⃣ «واریز کردم» بزن — بعد از تأیید فروشنده، ساتوشی‌ها میاد ولتت\n\n💡 نکته‌ها:\n• تو اتاق معامله می‌تونید بی‌اسم به هم پیام بدید\n• اگه معامله رو نخواستی ادامه بدی، «لغو» دوطرفه می‌شه\n• اختلافی پیش اومد؟ ⚖️ اختلاف رو بزن تا ادمین رسیدگی کنه\n• 💱 ارز معامله (تومان، دلار و…) از ⚙️ تنظیمات ← «ارز مبدا» عوض میشه — نرخ لحظه‌ای هم از همون ارز خونده میشه',
-  'wiz_side': 'بیا سفارشت رو بسازیم 👇\n\nمی‌خوای ساتوشی بفروشی یا بخری؟',
-  'wiz_amount': '💰 چقدر ساتوشی می‌خوای معاوضه کنی؟\n\nفقط عدد بفرست. مثال: 50000',
-  'wiz_price': '🏷 قیمتت رو چطور می‌فروشی/می‌خری؟\n\nهر واحدی راحته — خودت بنویس.\nمثال:\n• 6500000 تومان\n• 5.3$ برای هر 10k sats',
-  'wiz_method': '💳 آخر، توضیحات سفارش — روش پرداخت یا هر نکته‌ای که طرف مقابل باید بدونه (اختیاری).\n\nمثال: «فقط کارت به کارت بانک ملی» — یا خالی بفرست',
+  'tos_body': 'قبل از استفاده از این بخش، این شرایط رو بخون و بپذیر:\n\n1️⃣ معامله بین تو و طرف مقابلته. ربات فقط امانتدار ساتوشی‌هاست و ضامن قیمت نیست.\n\n2️⃣ خریدار موظفه قبل از واریز، قیمت این معامله رو خودش دستی بررسی و مقایسه کنه. ربات هیچ نقشی در تعیین قیمت نداره و قیمت ممکنه با بازار فرق داشته باشه.\n\n3️⃣ پرداخت پول بین خودتونه؛ ربات اون رو تأیید یا تضمین نمی‌کنه.\n\n4️⃣ ساتوشی‌ها تا وقتی فروشنده «✅ پول رسید، ساتوشی بده» نزده، نزد ربات امانت می‌مونه.\n\n5️⃣ تو اختلاف، تصمیم نهایی با مدیره.\n\n6️⃣ برای هر معامله‌ی موفق ۰.۵٪ کارمزد از فروشنده کسر می‌شه.',
+  'guide_text': '❓ راهنمای معامله\n\n📌 می‌خوای بفروشی؟\n1️⃣ «➕ سفارش جدید» رو بزن — مقدار و قیمت رو بده\n2️⃣ خریدار که پیدا شد، «🔒 سپردن ساتوشی به امانت ربات» رو بزن\n3️⃣ پول رو که دیدی «✅ پول رسید، ساتوشی بده» رو بزن — ساتوشی‌ها میره ولت خریدار\n\n📌 می‌خوای بخری؟\n1️⃣ تو بازار سفارش فروش رو انتخاب کن و «🤝 قبول می‌کنم» رو بزن\n2️⃣ فروشنده که ساتوشی‌ها رو سپرد، روش پرداختش رو ببین و پول رو بده، بعد «✅ پول رو واریز کردم» رو بزن\n3️⃣ با تأیید فروشنده ساتوشی‌ها میاد ولتت\n\n💡 اگه به توافق نرسیدید «⚖️ مشکل دارم» رو بزن؛ مدیر تصمیم می‌گیره.\n💱 برای عوض کردن ارز معامله (تومان، دلار و…) تو منوی اصلی «⚙️ تنظیمات» رو بزن و بعد «💱 ارز پایه».',
+  'wiz_what': '➕ سفارش جدید\n\nچه کاری می‌خوای بکنی؟',
+  'side_sell_sats': '💸 می‌فروشم — به ساتوشی', 'side_sell_fiat': '💸 می‌فروشم — به {fiat}',
+  'side_buy_sats': '🛒 می‌خرم — به ساتوشی', 'side_buy_fiat': '🛒 می‌خرم — به {fiat}',
+  'verb_sell': 'بفروشی', 'verb_buy': 'بخری',
+  'wiz_amount': '💰 چقدر ساتوشی می‌خوای {verb}؟\n\nفقط عدد بفرست. مثال: 50000',
+  'wiz_price': '🏷 همه‌ی {sats} sats رو چند {fiat} {verb}؟\n\nفقط عدد بفرست. مثال: 6500000',
+  'wiz_method': '💳 روش پرداخت رو بنویس — مثال: «کارت به کارت — بانک ملی».\nهر نکته‌ای که طرف مقابل باید بدونه هم همین‌جا بنویس.\n\nیا «رد کردن» رو بزن.',
+  'method_none': '💳 روش پرداخت: هنوز نوشته نشده (اختیاری)',
+  'method_set': '💳 روش پرداخت: {method}',
   'wiz_bad_amount': '⚠️ این عدد رو نشناستم. لطفاً فقط یه عدد ساتوشی بفرست (مثلاً 50000):',
   'wiz_review': '✍️ سفارشت آماده‌ست. یه نگاه بنداز:',
   'publish': '✅ ثبت و انتشار در بازار',
   'published': '✅ سفارشت تو بازار منتشر شد.',
   'order_none': '🎯 هنوز هیچ سفارشی تو بازار نیست.\nاولین نفر باش — «سفارش جدید» بزن.',
-  'take_confirm': '🤝 این سفارش رو برمی‌داری؟\n\nبا برداشتن، معامله بین شما شروع می‌شه:\n• فروشنده باید ساتوشی‌ها رو قفل کنه\n• تو هم تا آخر معامله همراهی کنی\n\nادامه می‌دی؟',
-  'taken_ok': '🤝 معاوضه شروع شد!\n\nاتاق معامله برات باز شد — از همین‌جا جلو ببر.',
-  'busy_trade': '🤝 یه معاوضه‌ی بازی داری!\n\nتا این معاوضه تموم نشه (یا بسته بشه) نمی‌تونی سفارش جدیدی برداری. از «معاوضه‌های در جریان» ادامه‌ش بده.',
+  'take_confirm': '🤝 این سفارش رو قبول می‌کنی؟\n\nبا قبول کردن معامله شروع می‌شه:\n• فروشنده باید تا ۳۰ دقیقه ساتوشی‌ها رو به امانت ربات بسپاره\n• بعد نوبت پرداخت و تأییده — تا آخرش همراه باش\n\nادامه می‌دی؟',
+  'busy_trade': '🤝 یه معامله‌ی بازی داری!\n\nتا این معامله تموم نشه (یا بسته بشه) نمی‌تونی سفارش جدیدی برداری. از «معامله‌های در جریان» ادامه‌ش بده.',
   'order_gone': '😌 دیر رسیدی — این سفارش همین الان برداشته شد.',
   'my_empty': 'هنوز هیچ سفارشی نساختی.\nبا «➕ سفارش جدید» اولین سفارشت رو بزن.',
   'mine_open': '🟢 تو بازار',
-  'mine_taken': '🤝 درگیر معامله',
+  'mine_taken': '🤝 در حال معامله',
   'mine_done': '✅ انجام شد',
   'mine_canceled': '⛔️ لغو شد',
   'mine_expired': '⏳ مهلتش تموم شد',
-  'my_canceled_ok': '⛔️ سفارشت لغو شد و از بازار برداشته شد.',
   'close_ord_btn': 'بستن سفارش',
   'close_ord_sure': '🔒 این سفارش رو از بازار برمی‌داری؟\n\nدیگه کسی نمی‌تونه برداشتش کنه و پستش هم از کانال حذف می‌شه.\n\nمطمئنی؟',
   'close_ord_yes': '⛔️ آره، ببندش',
   'close_ord_done': '⛔️ سفارشت بسته شد و از بازار برداشته شد.',
   'close_ord_taken': '🤝 این سفارش الان وسط یه معامله‌ست؛ تا معامله تموم بشه نمی‌تونی ببندیش.',
-  'you_are_seller': '💸 تو فروشنده‌ای',
-  'you_are_buyer': '🛒 تو خریداری',
-  'fee_l': '💸 کارمزد ۰.۵٪ (از فروشنده)',
-  'method_l': '💳 توضیحات',
-  'st_locking': '⏳ منتظریم فروشنده ساتوشی‌ها رو قفل کنه…\n\n🔐 ساتوشی‌ها تا آخر معاوضه تو نگه‌داری ربات قفل می‌مونه.\n⏰ اگه فروشنده تا ۳۰ دقیقه قفل نکنه، سفارش خودکار برمی‌گرده بازار.',
-  'st_lock_me': 'برای شروع معاوضه، اول ساتوشی‌ها + کارمزد رو قفل کن.\n\n🔒 تا وقتی قفل نشه خریدار کاری نمی‌کنه و معاوضه جلو نمی‌ره.',
-  'lock_sure': '🔒 قراره {amt} sats از ولتت به قفل ربات بره.\n\nاین پول تا آخر معاوضه قفل می‌مونه:\n• معاوضه خوب پیش بره → میره ولت خریدار\n• لغو دوطرفه یا اختلاف → برمی‌گرده ولت تو\n\nمطمئنی؟',
-  'st_locking_progress': '⏳ دارم ساتوشی‌ها رو قفل می‌کنم… چند لحظه صبر کن.',
-  'st_locked': '🔒 ساتوشی‌ها قفل شد.',
-  'locked_buyer': '💳 شماره کارت فروشنده رو همین‌جا بگیر و مبلغ رو واریز کن.\n✅ بعدش «واریز کردم» رو بزن.',
-  'locked_seller': '💳 شماره کارتت رو همین‌جا بفرست تا خریدار واریز کنه.\n💤 وقتی «واریز کردم» زد بهت خبر می‌دیم.',
-  'fiat_sure': '✅ تأیید می‌کنی پول رو واریز کردی؟\n\nاین یه اعلام رسمیه:\n• فروشنده با دیدنش آزادسازی می‌کنه\n• اگه دروغ باشه، پرونده میره دست ادمین\n\nواریز کردی؟',
-  'fiat_yes': '✅ آره، واریز کردم',
-  'st_fiat': '💸 خریدار واریزش رو تأیید کرد.',
-  'st_fiat_buyer': '⏳ منتظر بمون تا فروشنده ساتوشی‌ها رو آزاد کنه — به‌محض آزادسازی ساتوشی‌ها میره ولتت.\n⏰ اگه فروشنده تا ۲۴ ساعت آزاد نکنه، پرونده خودکار به ادمین می‌ره.',
-  'fiat_seller': '💰 حالا چک کن ببین پول واقعاً رسید.\n\nاگه رسید → «دریافت کردم» بزن تا ساتوشی‌ها بره ولت خریدار.\nاگه نرسیده → ⚖️ اختلاف بزن.',
-  'rel_btn': '✅ پول رسید — آزاد کن',
-  'rel_sure': '✅ تأیید می‌کنی پول رو گرفتی؟\n\n⚠️ این کار برگشتی نداره:\nساتوشی‌ها همون لحظه آزاد می‌شن و میرن ولت خریدار.\n\nمطمئنی؟',
-  'rel_yes': '✅ آره، آزادش کن',
-  'st_payout': '⏳ دارم ساتوشی‌ها رو آزاد می‌کنم و می‌فرستم ولت خریدار…',
-  'st_done': '🎉 معاوضه تموم شد!\n\n💰 ساتوشی‌ها رفتن ولت خریدار\n\nممنون که مستقیم معامله کردی 🙏',
-  'st_refunded': '↩️ معاوضه لغو شد — ساتوشی‌ها برگشت ولت فروشنده. جان سالم به در بردی 🙏',
-  'cx_btn': '🔄 لغو معاوضه',
-  'cx_sure': '🔄 می‌خوای معاوضه رو لغو کنی؟\n\nلغو فقط وقتی انجام می‌شه که طرف مقابل هم تأیید کنه (پس پول کسی گیر نمی‌کنه):\n• اونم تأیید کنه → ساتوشی‌ها برمی‌گرده ولت فروشنده\n• تأیید نکنه → معاوضه سر جاش می‌مونه\n\nدرخواست بفرستم؟',
-  'cx_yes': '🔄 آره، درخواست لغو',
-  'cx_req': '🔄 طرف مقابل درخواست لغو معاوضه داده.\n\nاگه تو هم موافقی، «🔄 لغو معاوضه» رو بزن تا ساتوشی‌ها برگشت ولت فروشنده بره.\nاگه مخالفی، کاری نکن — یا ⚖️ اختلاف بزن.',
-  'dispute_sure': '⚖️ می‌خوای اختلاف باز کنی؟\n\nیعنی:\n• پرونده‌ات میره دست ادمین\n• تا تصمیم ادمین، معاوضه می‌ایسته\n• ادمین می‌تونه ساتوشی‌ها رو به تو برسونه یا برگشت بزنه\n\nبازش کنم؟',
-  'dispute_yes': '⚖️ آره، اختلاف باز کن',
-  'dispute_open': '⚖️ پرونده‌ی اختلافت ثبت شد.\n\nادمین بررسی می‌کنه و تصمیم نهایی رو می‌گیره. تا اون موقع معاوضه ایستاده.',
-  'dispute_not_locked': '⚖️ هنوز ساتوشی‌ها قفل نشدن — تا وقتی فروشنده قفل نکرده چیزی برای اختلاف وجود نداره. اگه مشکلی داری، معاوضه رو لغو کن یا با طرف مقابل از طریق چت صحبت کن.',
-  'dispute_note': '⚖️ بگو دقیقاً مشکل چیه — توضیحت رو بنویس تا ضمیمه‌ی پرونده بشه:\n\n(اگه نمی‌خوای توضیح بدی، فقط یه چیزی بفرست تا پرونده ثبت شه)',
-  'lock_fail_bal': '⚠️ موجودیت کافی نیست!\n\nبرای این معاوضه باید {need} sats داشته باشی (مقدار سفارش + کارمزد ۰.۵٪).\nاول ولتت رو شارژ کن و دوباره امتحان کن.',
-  'lock_fail': '⚠️ قفل کردن انجام نشد: {err}\n\nیه بار دیگه امتحان کن. اگه نشد به ادمین خبر بده.',
-  'no_action': '⏳ الان نوبت تو نیست — منتظر بمون تا طرف مقابل کارش رو انجام بده.',
-  'active_title': '🔄 معاوضه‌های در جریان',
-  'active_none': 'هنوز معاوضه‌ای در جریان نداری.',
-  'ping_fiat': '💸 خریدار «واریز کردم» رو زد — پول رو چک کن و «دریافت کردم» رو بزن.',
-  'ping_release': '🎉 فروشنده آزاد کرد! ساتوشی‌ها داره میره ولتت.',
-  'cx_solo': '⛔️ معاوضه لغو شد (قبل از قفل — هیچ پولی قفل نبود). سفارش هم از بازار برداشته شد.',
-  'busy_locking': '⏳ دارم قفل می‌کنم… یه چند ثانیه صبر کن.',
-  'lock_held': '⚠️ نتیجه قفل مشخص نیست یا مهلتش تمام شده؛ دوباره پرداخت نکن. ممکن است دارایی گیر کند و ابزار بررسی امن هنوز آماده نیست. با ادمین تماس بگیر.',
-  'lock_amount_note': '🔐 مبلغ دقیق قفل: {amt} sats (مقدار + کارمزد + شناسه یکتا)؛ فقط و دقیقاً همین مبلغ قفل می‌شود.',
+  'you_are_seller': '💸 نقش تو: فروشنده',
+  'you_are_buyer': '🛒 نقش تو: خریدار',
+  'method_l': '💳 روش پرداخت',
+  'st_locking': '⏳ منتظر فروشنده: باید ساتوشی‌ها رو به امانت ربات بسپره.\n\n🔐 تا آخر معامله ساتوشی‌ها نزد ربات می‌مونه و هیچ‌کس نمی‌تونه جابه‌جاشون کنه.\n⏰ اگه تا ۳۰ دقیقه این کار انجام نشه، سفارش خودکار برمی‌گرده بازار.',
+  'st_locked': '🔒 ساتوشی‌ها نزد ربات امانته.',
+  'locked_buyer': '💳 روش پرداخت رو بالای همین پیام ببین و {amount} رو واریز کن.\nبعدش «پول رو واریز کردم» رو بزن.',
+  'locked_buyer_nomethod': '💳 {amount} رو واریز کن — روش پرداخت رو همین‌جا از فروشنده بپرس (اگه چت خاموشه، اول «💬 فعال‌سازی چت» رو بزن).\nبعدش «پول رو واریز کردم» رو بزن.',
+  'locked_seller': '💳 روش پرداختت رو اینجا بفرست (اگه چت خاموشه، اول «💬 فعال‌سازی چت» رو بزن).\n💤 وقتی خریدار «پول رو واریز کردم» رو بزنه خبرت می‌کنیم.',
+  'fiat_yes': '✅ بله، پرداختم',
+  'st_fiat': '💸 خریدار گفت پول رو واریز کرده. منتظر تأیید فروشنده…',
+  'st_fiat_buyer': '⏳ منتظر فروشنده بمون؛ به محض تأییدش ساتوشی‌ها می‌ره ولتت.\n⏰ اگه تا ۲۴ ساعت تأیید نکنه، معامله خودکار می‌ره دست مدیر.',
+  'fiat_seller': '💰 حسابت رو چک کن: {amount} واقعاً رسیده؟\n\n✅ رسید: «✅ پول رسید، ساتوشی بده» رو بزن.\n⚠️ نرسیده: صبر کن، یا اگه مشکل داری «⚖️ مشکل دارم» رو بزن.',
+  'rel_btn': '✅ پول رسید، ساتوشی بده',
+  'rel_yes': '✅ بله، ساتوشی‌ها رو بده به خریدار',
+  'st_payout': '⏳ دارم ساتوشی‌ها رو می‌فرستم ولت خریدار… چند ثانیه صبر کن.',
+  'st_refunding': '⏳ دارم ساتوشی‌ها رو برمی‌گردونم ولت فروشنده… چند ثانیه صبر کن.',
+  'st_done': '🎉 معامله تموم شد!\n\n💰 ساتوشی‌ها رفتن ولت خریدار',
+  'st_refunded': '↩️ معامله لغو شد — ساتوشی‌ها برگشت ولت فروشنده.',
+  'cx_btn': '🔄 لغو معامله',
+  'cx_yes': '✅ بله، لغو کن',
+  'cx_req': '🔄 طرف مقابل خواسته این معامله لغو بشه.\n\nتا وقتی تو هم «🔄 لغو معامله» رو نزنی هیچ چیزی جابه‌جا نمی‌شه.\nاگه مخالفی هیچ کاری نکن؛ اگه مشکل داری «⚖️ مشکل دارم» رو بزن.',
+  'dispute_yes': '⚖️ بله، بفرست برای مدیر',
+  'dispute_open': '⚖️ گزارشت رسید به مدیر. تا تصمیم بگیره معامله متوقف می‌مونه.',
+  'dispute_not_locked': 'هنوز چیزی به امانت سپرده نشده که بشه گزارش داد. اگه فروشنده معطل می‌کنه، «🔄 لغو معامله» رو بزن.',
+  'dispute_note': '⚖️ مشکل رو یه خط بنویس تا مدیر بخونه:\n\n(اگه نمی‌خوای توضیح بدی، فقط یه چیزی بفرست تا گزارش ثبت شه)',
+  'lock_fail_bal': '⚠️ موجودیت کافی نیست!\n\nبرای این معامله باید {need} sats داشته باشی (مقدار سفارش + کارمزد ۰.۵٪).\nاول ولتت رو شارژ کن و دوباره امتحان کن.',
+  'no_action': '⏳ الان این کار انجام نمی‌شه: یا نوبت تو نیست، یا این دکمه دیگه فعاله نیست. پیام معامله رو دوباره باز کن.',
+  'err_internal_short': '⚠️ یه مشکلی پیش اومد. کمی بعد دوباره امتحان کن.',
+  'active_title': '🔄 معامله‌های در جریان',
+  'ping_fiat': '💸 خریدار زد «پول رو واریز کردم».\nحسابت رو چک کن؛ اگه {amount} رسید، «✅ پول رسید، ساتوشی بده» رو بزن.',
+  'cx_solo': '⛔️ معامله لغو شد — هنوز چیزی به امانت سپرده نشده بود. سفارش از بازار برداشته شد.',
+  'busy_locking': '⏳ دارم ساتوشی‌ها رو به امانت ربات می‌سپارم… یه چند ثانیه صبر کن.',
+  'lock_held': '⚠️ نتیجه سپردن به امانت مشخص نیست یا مهلتش تمام شده؛ دوباره پرداخت نکن. ممکن است دارایی گیر کند و ابزار بررسی امن هنوز آماده نیست. با ادمین تماس بگیر.',
+  'lock_amount_note': '🔐 دقیقاً {amt} sats سپرده می‌شه: {amt_main} sats معامله + {fee} sats کارمزد + {uniq} sats که این معامله رو از بقیه جدا می‌کنه.',
   'adm_lock_auto': '✅ p2p: قفل معامله #{id} با مبلغ یکتای {amount} sats به‌صورت خودکار تأیید شد.',
-  'fiat_timeout_dispute': '⚖️ مهلت تأیید واریز گذشته؛ پرونده برای بررسی به ادمین رفت. پول خودکار برگشت نمی‌خورد.',
-  'busy_fiating': '⏳ ثبت «واریز کردم»…',
-  'room_close': '🔒 بستن اتاق',
-  'room_closed': '🗑 اتاق معاوضه بسته شد. ساتوشی‌ها تو ولتته — برای معامله بعدی «🤝 P2P» رو بزن.',
-  'rate_ask': '⭐ این معاوضه چطور بود؟ به طرف مقابل امتیاز بده:',
-  'rate_done': '⭐ امتیازت ثبت شد — ممنون!',
-  'price_mode': '🏷 قیمت رو چطور می‌خوای تعیین کنی؟',
-  'price_fixed': '📌 قیمت ثابت',
-  'price_float': '📈 قیمت لحظه‌ای (نرخ ربات)',
-  'wiz_fiat_amount': '💰 چند تومان می‌خوای؟\n\nفقط عدد بفرست. مثال: 5000000',
-  'wiz_bad_fiat': '⚠️ عدد معتبر نیست. فقط عدد تومانی بفرست. مثال: 5000000',
-  'wiz_premium': '📈 چند درصد پریمیوم/تخفیف؟\n\n'
-                 'یه دکمه بزن، یا عدد با علامت بفرست: ‎+2%‎ یعنی ۲٪ گروتر از نرخ، ‎-1%‎ یعنی ۱٪ ارزون‌تر.\n'
-                 '0 یعنی همون نرخ.',
+  'fiat_timeout_dispute': '⚖️ مهلت تأیید گذشته؛ گزارش برای بررسی رفت دست مدیر. پول خودکار برنمی‌خورد.',
+  'busy_fiating': '⏳ ثبت «پول رو واریز کردم»…',
+  'room_close': '🔒 بستن این معامله',
+  'room_closed': '🗑 پنجره‌ی این معامله بسته شد. ساتوشی‌ها تو ولتته.',
+  'rate_ask': '⭐ این معامله چطور بود؟ به طرف مقابل امتیاز بده (اختیاری):',
+  'price_mode': '🏷 قیمت رو چطور حساب کنیم؟',
+  'price_fixed': '📌 قیمت ثابت — خودم می‌گم',
+  'price_float': '📈 قیمت بازار در همون لحظه (بدون درصد)',
+  'price_float_pct': '📈 قیمت بازار + گرون‌تر یا ارزون‌تر (درصد)',
+  'wiz_fiat_amount': '💰 چند {fiat} می‌خوای {verb}؟\n\nفقط عدد بفرست. مثال: 5000000',
+  'wiz_bad_fiat': '⚠️ عدد معتبر نیست. فقط عدد {fiat} بفرست. مثال: 5000000',
+  'wiz_premium': '📈 چند درصد گرون‌تر یا ارزون‌تر از قیمت بازار؟\n\n'
+                 '‎+2‎ یعنی ۲٪ گرون‌تر، ‎-1‎ یعنی ۱٪ ارزون‌تر، 0 یعنی دقیقاً قیمت بازار.',
   'wiz_bad_premium': '⚠️ عدد معتبر نیست. مثل ‎+2%‎ یا -1 یا 0 بفرست.',
-  'float_preview': '📈 نرخ لحظه‌ای از نرخ خود ربات خونده میشه.',
-  'float_no_rate': '⚠️ الان نرخ در دسترس نیست — چند دقیقه بعد دوباره امتحان کن یا قیمت ثابت بذار.',
-  'unit_ask': '📏 می‌خوای چطور مقدار معامله رو مشخص کنی؟',
-  'unit_sats': '🪙 ساتوشی',
-  'unit_toman': '💵 {fiat}',
+  'float_no_rate': '⚠️ الان قیمت بازار در دسترس نیست — چند دقیقه بعد دوباره امتحان کن یا قیمت ثابت بذار.',
   'unit_sats_word': 'sats',
-  'wiz_sats_amount': '🪙 چند ساتوشی؟\n\nفقط عدد بفرست. مثال: 50000',
   'fixed_resolved': '✅ ثبت شد: {sats} sats در برابر {fiat} تومان ({prem}%)',
-  'wiz_sats_price': '🪙 چند ساتوشی می‌خوای در برابر این مبلغ بفروشی؟\n\nفقط عدد بفرست. مثال: 50000',
+  'wiz_sats_price': '🪙 در ازای {fiatamt} {fiat} چند ساتوشی {verb}؟\n\nفقط عدد بفرست. مثال: 50000',
   'wiz_bad_sats': '⚠️ عدد معتبر نیست. فقط عدد ساتوشی بفرست. مثال: 50000',
-  'fiat_hint': '💱 ارز معامله از ⚙️ تنظیمات ← «ارز مبدا» قابل تغییره',
+  'wiz_bad_price': '⚠️ عدد معتبر نیست. فقط عدد بفرست، بدون واحد. مثال: 6500000',
   'own_order_note': '📌 این سفارش مال خودته — از «🧾 سفارش‌های من» مدیریتش کن.',
   'fee_short': 'کارمزد',
-  'float_tag': 'نرخ لحظه‌ای',
+  'float_tag': 'قیمت بازار',
   'chat_btn': '💬 فعال‌سازی چت',
   'chat_off_btn': '💬 غیرفعال‌سازی چت',
   'chat_turned_on': '💬 چت فعال شد — پیام‌هات بی‌اسم میره برای طرف مقابل. هر وقت خواستی با «💬 غیرفعال‌سازی چت» ببندش.',
-  'chat_turned_off': '🔇 چت قطع شد. اگه بعداً خواستی، دوباره «💬 چت» رو بزن.',
+  'chat_turned_off': '🔇 چت قطع شد. هر وقت خواستی دوباره «💬 فعال‌سازی چت» رو بزن.',
   'chat_off_notice': '🔇 چت توسط طرف مقابل غیرفعال شد. هرکدومتون می‌تونید دوباره فعالش کنید.',
-  'chat_note': '💬 پیامت (بی‌اسم) میره برای طرف مقابل:',
-  'partner_gone': '⏰ معاوضه‌ات لغو شد — فروشنده سر وقتش ساتوشی‌ها رو قفل نکرد.',
-  'order_back_sell': '♻️ معاوضه به جایی نرسید و سفارشت دوباره برگشت بازار. منتظر خریدار جدید بمون.',
-  'order_back_buy': '♻️ معاوضه به جایی نرسید و سفارشت دوباره برگشت بازار. منتظر فروشنده جدید بمون.',
-  'lock_timeout_self': '⏰ معاوضه لغو شد — تا مهلت ۳۰ دقیقه‌ای ساتوشی‌ها قفل نشد.',
-  'fiat_warn': '⏰ هشدار: ۲ ساعت از قفل شدن ساتوشی‌ها می‌گذره و خریدار هنوز «واریز کردم» نزده.\n\n• خریدار هنوز وقت داره واریز کنه\n• اگه هر دوتون می‌خوایید کنسل کنید، «🔄 لغو معاوضه» رو بزنید\n• اگه مشکلی پیش اومده، ⚖️ اختلاف باز کنین',
-  'auto_dispute': '⚖️ ۲۴ ساعت گذشت و فروشنده هنوز آزادسازی نکرده.\n\nپرونده به‌صورت خودکار به ادمین رفت — به‌زودی بررسی و تصمیم می‌گیره.',
-  'lock_btn': '🔒 قفل می‌کنم',
-  'lock_yes': '🔒 بله، قفل کن',
-  'fiat_btn': '✅ واریز کردم',
-  'dispute_btn': '⚖️ اختلاف',
+  'partner_gone': '⏰ معامله‌ات لغو شد — فروشنده سر وقتش ساتوشی‌ها رو به امانت ربات نسپرد.',
+  'order_back_sell': '♻️ معامله به جایی نرسید و سفارشت دوباره برگشت بازار. منتظر خریدار جدید بمون.',
+  'order_back_buy': '♻️ معامله به جایی نرسید و سفارشت دوباره برگشت بازار. منتظر فروشنده جدید بمون.',
+  'lock_timeout_self': '⏰ معامله لغو شد — تا مهلت ۳۰ دقیقه‌ای ساتوشی‌ها به امانت ربات سپرده نشد.',
+  'fiat_warn': '⏰ هشدار: ۲ ساعت از سپرده شدن ساتوشی‌ها می‌گذره و خریدار هنوز «پول رو واریز کردم» نزده.\n\n• خریدار هنوز وقت داره واریز کنه\n• اگه هر دوتون می‌خوایید لغوش کنید، «🔄 لغو معامله» رو بزنید\n• اگه مشکلی پیش اومده، «⚖️ مشکل دارم» رو بزنید',
+  'auto_dispute': '⚖️ ۲۴ ساعت گذشت و فروشنده هنوز ساتوشی‌ها رو نداد.\n\nگزارشش خودکار رفت دست مدیر — به‌زودی بررسی می‌کنه و تصمیم می‌گیره.',
+  'lock_btn': '🔒 سپردن ساتوشی به امانت ربات',
+  'lock_yes': '✅ بله، {amt} sats رو می‌سپارم',
+  'fiat_btn': '✅ پول رو واریز کردم',
+  'dispute_btn': '⚖️ مشکل دارم',
   'cancel': '❌ لغو',
   'skip': 'رد کردن',
   'market': 'بازار',
   'new_order': '➕ سفارش جدید',
   'my_orders': '🧾 سفارش‌های من',
   'guide': '❓ راهنما',
-  'back_p2p': '« P2P',
+  'back_p2p': '« معامله',
+  'orders_channel': '📢 کانال سفارش‌ها',
   'back_menu': '« منو',
-  'take': '🤝 بردار',
-  'take_yes': '✅ آره، برمی‌دارم',
+  'take': '🤝 قبول می‌کنم',
+  'take_yes': '✅ بله، شروع کن',
   'my_cancel': '❌ لغو',
   'side_sell': '💸 فروش',
   'side_buy': '🛒 خرید',
   'seller': 'فروشنده',
   'buyer': 'خریدار',
   'tos_ok': '✅ می‌پذیرم',
-  'chat_off': '🔇 چت این معاوضه بسته شد.',
-  'timeout_generic': '⏰ تایم‌اوت',
-  'of': 'از',
-  'room_head': '🤝 معاوضه #{id} — {role}',
+  'room_head': '🤝 معامله #{id} — {role}',
+  'room_peer_stats': '👤 طرف مقابل: {stats}',
   'price_l': '🏷 قیمت',
   'amount_l': '💰 مقدار',
-  'st_canceled': '⛔️ این معاوضه لغو شد.',
+  'st_canceled': '⛔️ این معامله لغو شد.',
   # ---- item 23 migrations (fa = today's fa bytes; en follows decision #8) ----
-  'timer_lock_wait': '⏱ مهلت قفل ساتوشی: {m} دقیقه و {s} ثانیه باقی‌مانده',
-  'timer_lock_expired': '⏰ مهلت قفل تمام شده',
-  'timer_locked': '⏱ مهلت واریز خریدار: {rm} دقیقه',
-  'timer_locked_over': '⏰ مهلت گذشته ({em} دقیقه) — فروشنده می‌تواند درخواست بررسی اختلاف بدهد؛ بازگشت خودکار نیست',
-  'timer_fiat': '⏱ زمان گذشته از واریز: {eh} ساعت | مهلت آزادسازی فروشنده: {rh} ساعت باقی‌مانده',
+  'dur_m': '{m} دقیقه',
+  'dur_h': '{h} ساعت',
+  'dur_hm': '{h} ساعت و {m} دقیقه',
+  'timer_lock_wait': '⏱ فرصت سپردن ساتوشی‌ها به امانت ربات: {m} دقیقه و {s} ثانیه',
+  'timer_lock_expired': '⏰ فرصت سپردن ساتوشی‌ها به امانت ربات تمام شد',
+  'timer_locked': '⏱ خریدار {left} فرصت داره پول رو واریز کنه',
+  'timer_locked_over': '⏰ زمان واریز گذشته ({gone}) — فروشنده می‌تونه «⚖️ مشکل دارم» رو بزن؛ خودکار چیزی برمی‌گرده',
+  'timer_fiat': '⏱ زمان گذشته از «پول رو واریز کردم»: {gone} | فروشنده {left} فرصت داره ساتوشی‌ها رو بده',
   'card_sell': '💸 فروش ساتوشی',
   'card_buy': '🛒 خرید ساتوشی',
   'rate_market': '📈 قیمت بازار ({src_name}){prem_tag}',
   'amount_sats': '🪙 {amount} sats',
   'amount_fiat': '💵 {amount} {fiat} {flag}',
   'chat_relay_msg': '💬 #{tid}\n{text}',
+  'fwd_mark': '↩️ فورواردشده',
   'msg_sent': '✅ ارسال شد',
   'msg_fail': '⚠️ ارسال نشد — دوباره امتحان کن',
   'rate_saved': '⭐ ثبت شد',
-  'username_nudge': '⚠️ برای استفاده از بخش P2P یه یوزرنیم تلگرام ست کن (تنظیمات تلگرام → Username).',
+  'username_nudge': '💡 (اختیاری) اگه تو تلگرام یه username ست کنی، تو گزارش‌های مشکل راحت‌تر شناخته می‌شی.',
   'banned_answer': '🚫 دسترسی‌ات به P2P مسدود شده.',
   'testing_answer': '⚠️ P2P در حال تست است.',
   'expired_channel': '⏳ منقضی شد',
   'expired_notify': '⏳ سفارش #{id} مهلتش تموم شد و از بازار برداشته شد.',
   'refunded_channel': '↩️ برگشت خورد',
-  'done_channel': '✅ سفارش #{tid} با موفقیت انجام شد\n🪙 {sats} sats در ازای {fiat} {unit} معامله شد',
-  'done_channel_noamt': '🪙 {sats} sats معامله شد',
+  'done_channel': '✅ سفارش #{tid} با موفقیت انجام شد\n\n🪙 {sats} ساتوشی با {fiat} {unit} معامله شد',
+  'done_channel_noamt': '🪙 {sats} ساتوشی معامله شد',
   'done_channel_mark': '✅ انجام شد',
   'p2p_btn_active': '({n} در جریان)',
-  'ttl_ask': '⏳ سفارش تا کی تو بازار بمونه؟',
+  'p2p_btn': '🤝 معامله',
   'ttl_12h': '12 ساعت',
   'ttl_24h': '24 ساعت',
   'ttl_2d': '2 روز',
-  'ttl_line': '\n⏳ مهلت: {label}',
+  'ttl_btn': '⏱ مهلت سفارش: {label} — برای تغییر بزن',
   # ---- UI/UX pass: card/room literals moved into the pack ----
-  'timer_fiat_over': '⏰ مهلت آزادسازی گذشته ({eh} ساعت) — ساتوشی‌ها رو آزاد کن یا درخواست بررسی اختلاف بده',
+  'timer_fiat_over': '⏰ زمان تأیید گذشته ({gone}) — فروشنده «✅ پول رسید، ساتوشی بده» رو بزن یا «⚖️ مشکل دارم»',
   'fixed_price_line': '🏷 به قیمت {price} {fiat}',
   'mf_all': 'همه', 'mf_sell': '💸 فروش', 'mf_buy': '🛒 خرید',
   'card_own': '📌 این سفارش مال خودته',
-  'take_sell_order': '🛒 خرید ساتوشی', 'take_buy_order': '💸 فروش ساتوشی',
+  'take_sell_order': '🤝 ادامه در ربات', 'take_buy_order': '🤝 ادامه در ربات',
   'stats_word': 'معامله',
-  'stats_hist': '👤 کاربر در {days} روز {trades} معامله موفق داشته',
+  'stats_hist': '{trades} معامله موفق',
+  'stats_new': 'کاربر جدید',
   'prem_custom': '✍️ دستی',
-  'rate_line': '📈 نرخ: {src}{ptag}',
+  'rate_line': '📈 قیمت بازار: {src}{ptag}',
   # live-rate price line: the actual fiat value of the sats, computed at
   # render — label on its own line, then flag + amount + currency code;
   # premium/source live on the 📈 rate line, not here
   'live_price_line': '🏷 قیمت لحظه‌ای:\n{flag} {fiat} {code}',
   'live_price_norate': '🏷 قیمت لحظه‌ای: {sats} sats (نرخ الان در دسترس نیست)',
+  # order price line (channel AND in-bot cards, stage C2): the FULL rate spec
+  # — source word, signed premium tag and the render-time value in the
+  # LISTING's currency on one line (live_price_line stays for the trade room's
+  # struck price)
+  'rate_src_yadio': 'نرخ yadio.io',
+  'channel_rate_line': '📈 {src}{ptag} · 🏷 {flag} {fiat} {code}',
  },
  'en': {
   'event_missing': 'Event not found.', 'event_detail': 'Event #{id}\nPayment ID: {pid}\n{direction} {amount} · {status}\nConflict: {conflict}\nObservations:\n{evidence}\nReview: {review}\nIdentity is not proven. Reviewing does not attribute or move funds.',
@@ -742,24 +749,27 @@ TXT = {
   'trade_notice_invalidated': 'Trade #{id}: conflicting evidence invalidated the outcome; investigation required. A prior payment cannot be automatically reversed.',
   'trade_notice_settlement_held': 'Trade #{id}: settlement evidence incomplete; automatic completion held for admin review.',
   'trade_notice_fee_due': '✅ Trade #{id} settled — a fee of {fee} {unit} is ready to collect (Admin panel › Fees)',
-  'home_title': '🤝 P2P Exchange',
-  'home_body': 'Trade your sats directly with people.\nThe bot only holds the funds; both sides set the price.',
+  'home_title': '🤝 P2P Trading',
+  'home_body': "Trade your sats directly with people — no exchange.\n\n🔑 How it works\n• The seller posts an order and locks the sats with the bot\n• The buyer pays the seller directly (any method you agree on)\n• The seller confirms and the sats go to the buyer's wallet\n\n🛡 If you cannot agree, the admin reviews and decides.",
   'home_fee': '💸 Fee: 0.5% from the seller',
-  'tos_title': '🤝 P2P Exchange Agreement',
-  'tos_body': 'By entering this section you accept:\n\n• The trade is between you and your counterparty; the bot only holds the sats\n• The BUYER must manually review the price and value of this deal — the bot plays NO role in pricing\n• The seller sets the price and it may differ from market\n• The bot is not responsible for fiat payment; proving it is on the two of you\n• Sats stay locked in the bot escrow until the seller taps "received"\n• In a dispute, the admin decides\n• A 0.5% fee is taken from the seller',
-  'market_hint': 'Browse the orders 👇 — use ⬅️ ➡️. Take a counter-order and the trade starts.',
-  'guide_text': '❓ Guide\n\n1️⃣ Seller posts an order and locks sats+fee\n2️⃣ Buyer sends the fiat transfer\n3️⃣ Seller confirms and sats go to the buyer wallet\n\n🔐 Funds stay in the bot lock until the end\n💬 Chat anonymously inside the trade room\n⚖️ Disputes are decided by the admin\n💱 Change your trade currency (toman, USD, …) in ⚙️ Settings — live rates follow it',
-  'wiz_side': '💸 Sell or 🛒 buy?',
-  'wiz_amount': '💰 How many sats? (number only)',
-  'wiz_price': '🏷 Write your price — any unit you like.\ne.g. 6500000 toman  or  5.3$ per 10k sats',
-  'wiz_method': '💳 Write notes — payment method or anything else (optional)',
+  'tos_title': '🤝 P2P Trading Terms',
+  'tos_body': 'By entering this section you accept:\n\n• The trade is between you and your counterparty; the bot only holds the sats\n• The BUYER must manually review the price and value of this deal — the bot plays NO role in pricing\n• The seller sets the price and it may differ from market\n• The bot is not responsible for fiat payment; proving it is on the two of you\n• Sats stay locked in the bot escrow until the seller taps "Got it — send the sats"\n• In a dispute, the admin decides\n• A 0.5% fee is taken from the seller',
+  'guide_text': '❓ Guide\n\n📌 Selling? Post an order, then lock the sats with the bot when a buyer takes it. When the money arrives tap "✅ Got it — send the sats".\n\n📌 Buying? Accept a sell order, wait for the seller to lock, pay using their details, tap "✅ I paid". The sats arrive when the seller confirms.\n\n💡 Problems? Tap "⚖️ Report a problem" — the admin decides.\n💱 To change the currency (toman, USD, …), open "⚙️ Settings" in the main menu and tap "💱 Fiat Currency".',
+  'wiz_what': '➕ New order\n\nWhat do you want to do?',
+  'side_sell_sats': '💸 Sell — in sats', 'side_sell_fiat': '💸 Sell — in {fiat}',
+  'side_buy_sats': '🛒 Buy — in sats', 'side_buy_fiat': '🛒 Buy — in {fiat}',
+  'verb_sell': 'sell', 'verb_buy': 'buy',
+  'wiz_amount': '💰 How many sats do you want to {verb}?\n\nSend just the number. Example: 50000',
+  'wiz_price': '🏷 How many {fiat} for all the {sats} sats you {verb}?\n\nSend just the number. Example: 6500000',
+  'wiz_method': '💳 Write the payment method — e.g. "Bank transfer — Melli". Anything the other side should know goes here too.\n\nOr tap Skip.',
+  'method_none': '💳 Payment method: not written yet (optional)',
+  'method_set': '💳 Payment method: {method}',
   'wiz_bad_amount': '⚠️ Send a valid sats number:',
   'wiz_review': '✍️ Your order:',
   'publish': '✅ Post order',
   'published': '✅ Order posted to the market.',
   'order_none': '🎯 No orders on the market right now.',
-  'take_confirm': '🤝 Take this order?\n\nTaking it starts the trade and you must carry it through to the lock.',
-  'taken_ok': '🤝 Trade started!',
+  'take_confirm': '🤝 Accept this order?\n\nAccepting starts the trade:\n• The seller has 30 minutes to lock the sats with the bot\n• Then payment and confirmation — stay until the end\n\nContinue?',
   'busy_trade': '🤝 You already have a trade in progress!\n\nFinish (or close) it before taking another order. Continue from "Trades in progress".',
   'order_gone': '⚠️ This order was just taken by someone else.',
   'my_empty': 'No orders yet.',
@@ -768,167 +778,162 @@ TXT = {
   'mine_done': 'done',
   'mine_canceled': 'canceled',
   'mine_expired': 'expired',
-  'my_canceled_ok': '⛔️ Order canceled.',
   'close_ord_btn': 'Close order',
   'close_ord_sure': '🔒 Take this order off the market?\n\nNobody can take it anymore and the channel post is removed.\n\nSure?',
   'close_ord_yes': '⛔️ Yes, close it',
   'close_ord_done': '⛔️ Order closed and removed from the market.',
   'close_ord_taken': "🤝 This order is mid-trade; you can't close it until the trade finishes.",
-  'you_are_seller': "💸 You're the seller",
-  'you_are_buyer': "🛒 You're the buyer",
-  'fee_l': '💸 Fee (from seller)',
+  'you_are_seller': '💸 You are the seller',
+  'you_are_buyer': '🛒 You are the buyer',
   'method_l': '💳 Method',
-  'st_locking': '⏳ Waiting for the seller to lock the sats…',
-  'st_lock_me': 'To start, lock sats + fee:',
-  'lock_sure': '🔒 {amt} sats will go from your wallet to the bot lock. Sure?',
-  'st_locking_progress': '⏳ Locking…',
-  'st_locked': '🔒 Sats are locked!',
-  'locked_buyer': "💳 Get the seller's card number here in chat and send the payment.\n✅ Then tap \"I paid\".",
-  'locked_seller': "💳 Send your card number right here so the buyer can pay.\n💤 We'll ping you when they tap \"I paid\".",
-  'fiat_sure': '✅ Confirm you paid?\nThis is an official claim — the seller will release after it.',
+  'st_locking': '⏳ Waiting for the seller to lock the sats with the bot.\n\n🔐 They stay with the bot until the trade ends — nobody can move them.\n⏰ If nothing happens within 30 minutes, the order returns to the market automatically.',
+  'st_locked': '🔒 Sats are locked with the bot.',
+  'locked_buyer': '💳 Pay {amount} using the payment details above.\nThen tap "I paid".',
+  'locked_buyer_nomethod': '💳 Pay {amount} — ask the seller here for their payment details (if chat is off, tap "💬 Turn chat ON" first).\nThen tap "I paid".',
+  'locked_seller': '💳 Send your payment details here (if chat is off, tap "💬 Turn chat ON" first).\n💤 We will ping you when the buyer taps "I paid".',
   'fiat_yes': '✅ Yes, I paid',
-  'st_fiat': '💸 The buyer confirmed the payment.',
-  'st_fiat_buyer': "⏳ Wait for the seller to release — the sats go to your wallet as soon as he does.\n⏰ If he doesn't release within 24h, the case goes to the admin automatically.",
-  'fiat_seller': 'Check the money arrived, then release.',
-  'rel_btn': '✅ Received — release',
-  'rel_sure': '✅ Confirm you received it?\nThe sats release to the buyer wallet. This cannot be undone!',
-  'rel_yes': '✅ Yes, release',
-  'st_payout': '⏳ Releasing sats to the buyer…',
-  'st_done': '🎉 Trade complete!\nThe sats landed in the buyer wallet.',
-  'st_refunded': '↩️ Trade canceled — sats returned to the seller.',
-  'cx_btn': '🔄 Cancel',
-  'cx_sure': '🔄 Send a cancel request?\nIf the counterparty confirms too, the funds return.',
-  'cx_yes': '🔄 Yes, request cancel',
-  'cx_req': '🔄 The counterparty requested a cancel.\nIf you agree, tap "🔄 Cancel" too.',
-  'dispute_sure': '⚖️ Open a dispute?\nThe case goes to the admin and the trade pauses.',
-  'dispute_yes': '⚖️ Yes, dispute',
-  'dispute_open': '⚖️ Dispute filed. The admin will review and decide.',
-  'dispute_not_locked': "⚖️ The sats aren't locked yet — nothing is in escrow to dispute. Cancel the trade or talk it out in chat.",
-  'dispute_note': '⚖️ Write your explanation here to attach to the case (or just confirm):',
+  'st_fiat': '💸 The buyer says they paid. Waiting for the seller…',
+  'st_fiat_buyer': '⏳ Wait for the seller — the sats reach your wallet the moment they confirm.\n⏰ If they do not confirm within 24 hours, the trade goes to the admin automatically.',
+  'fiat_seller': '💰 Check your account: did {amount} really arrive?\n\n✅ Yes: tap "✅ Got it — send the sats".\n⚠️ No: wait, or tap "⚖️ Report a problem".',
+  'rel_btn': '✅ Got it — send the sats',
+  'rel_yes': '✅ Yes, send the sats to the buyer',
+  'st_payout': "⏳ Sending the sats to the buyer's wallet… a few seconds.",
+  'st_refunding': "⏳ Sending the sats back to the seller's wallet… a few seconds.",
+  'st_done': "🎉 Trade complete!\n\n💰 The sats landed in the buyer's wallet",
+  'st_refunded': "↩️ Trade canceled — the sats went back to the seller's wallet.",
+  'cx_btn': '🔄 Cancel trade',
+  'cx_yes': '✅ Yes, cancel',
+  'cx_req': '🔄 The other side asked to cancel this trade.\n\nNothing moves until you also tap "🔄 Cancel trade".\nIf you disagree, do nothing; if there is a problem tap "⚖️ Report a problem".',
+  'dispute_yes': '⚖️ Yes, call the admin',
+  'dispute_open': '⚖️ Your report went to the admin. The trade stays paused until they decide.',
+  'dispute_not_locked': 'Nothing is locked yet, so there is nothing to report. If the seller is stalling, tap "🔄 Cancel trade".',
+  'dispute_note': '⚖️ Describe the problem in one line so the admin can read it:\n\n(If you would rather not explain, send anything to file the report.)',
   'lock_fail_bal': '⚠️ Balance is below {need} sats (amount + fee). Top up first.',
-  'lock_fail': '⚠️ Lock failed: {err}',
-  'no_action': 'Not your turn now.',
+  'no_action': '⏳ Not possible right now: it is not your turn, or this button is no longer active. Reopen the trade message.',
+  'err_internal_short': '⚠️ Something went wrong. Please try again shortly.',
   'active_title': '🔄 Trades in progress',
-  'active_none': 'No trades in progress.',
-  'ping_fiat': '💸 The buyer tapped "I paid" — check and tap "Released".',
-  'ping_release': '🎉 The seller released! Sats are on the way to your wallet.',
-  'cx_solo': '⛔️ Trade canceled (pre-lock — no sats were held). The order was removed from the market.',
-  'busy_locking': '⏳ Locking… hang on a few seconds.',
+  'ping_fiat': '💸 The buyer tapped "I paid".\nCheck your account; if {amount} arrived, tap "✅ Got it — send the sats".',
+  'cx_solo': '⛔️ Trade canceled — nothing had been locked yet. The order was removed from the market.',
+  'busy_locking': '⏳ Locking the sats with the bot… hang on a few seconds.',
   'lock_held': '⚠️ Lock outcome unknown or deadline passed. Do not pay again; funds may remain stuck because safe reconciliation is not yet available. Contact an admin.',
-  'lock_amount_note': '🔐 Exact lock amount: {amt} sats (amount + fee + unique tag); exactly this amount will be locked.',
+  'lock_amount_note': '🔐 Exactly {amt} sats will be locked: {amt_main} sats for the trade + {fee} sats fee + {uniq} sats that make this trade unique.',
   'adm_lock_auto': '✅ p2p: trade #{id} lock auto-verified by its unique amount of {amount} sats.',
-  'fiat_timeout_dispute': '⚖️ Fiat confirmation timed out. The case was sent to an admin; there is no automatic refund.',
-  'busy_fiating': '⏳ Confirming payment…',
-  'room_close': '🔒 Close room',
-  'room_closed': '🗑 Trade room closed. Your sats are in your wallet — tap "🤝 P2P" for the next trade.',
-  'rate_ask': '⭐ How was this trade? Rate the counterparty:',
-  'rate_done': '⭐ Rating saved — thanks!',
-  'price_mode': '🏷 How do you want to set the price?',
-  'price_fixed': '📌 Fixed price',
-  'price_float': "📈 Live rate (bot's rate)",
-  'wiz_fiat_amount': '💰 How many Toman?\n\nSend just the number. Example: 5000000',
-  'wiz_bad_fiat': '⚠️ Not a valid number. Send the Toman amount only. Example: 5000000',
-  'wiz_premium': '📈 Premium/discount percent?\n\nTap a button, or send a signed number: +2 means 2% above the rate, -1 means 1% below. 0 = at rate.',
+  'fiat_timeout_dispute': '⚖️ Confirm time is over. The report went to the admin; there is no automatic refund.',
+  'busy_fiating': '⏳ Recording your payment…',
+  'room_close': '🔒 Close this trade',
+  'room_closed': '🗑 This trade window is closed. Your sats are in your wallet.',
+  'rate_ask': '⭐ How was this trade? Rate the other side (optional):',
+  'price_mode': '🏷 How should the price be set?',
+  'price_fixed': "📌 Fixed price — I'll say it",
+  'price_float': '📈 Market rate (no percent)',
+  'price_float_pct': '📈 Market rate +/− a percent',
+  'wiz_fiat_amount': '💰 How many {fiat} do you want to {verb}?\n\nSend just the number. Example: 5000000',
+  'wiz_bad_fiat': '⚠️ Not a valid number. Send the {fiat} amount only. Example: 5000000',
+  'wiz_premium': '📈 How many percent above or below the market rate?\n\n+2 = 2% more expensive, -1 = 1% cheaper, 0 = exactly market rate.',
   'wiz_bad_premium': '⚠️ Not valid. Send like +2 or -1 or 0.',
-  'float_preview': "📈 Live rate is read from the bot's own rate engine.",
-  'float_no_rate': '⚠️ Rate unavailable right now — try again later or use a fixed price.',
-  'unit_ask': '📏 How do you want to set the amount?',
-  'unit_sats': '🪙 Sats',
-  'unit_toman': '💵 {fiat}',
+  'float_no_rate': '⚠️ Market rate unavailable right now — try again later or use a fixed price.',
   'unit_sats_word': 'sats',
-  'wiz_sats_amount': '🪙 How many sats?\n\nSend just the number. Example: 50000',
   'fixed_resolved': '✅ Set: {sats} sats for {fiat} ({prem}%)',
-  'wiz_sats_price': '🪙 How many sats do you want for this amount?\n\nSend just the number. Example: 50000',
+  'wiz_sats_price': '🪙 How many sats do you want to {verb} for {fiatamt} {fiat}?\n\nSend just the number. Example: 50000',
   'wiz_bad_sats': '⚠️ Not a valid number. Send the sats amount only. Example: 50000',
-  'fiat_hint': '💱 Change the trade currency in ⚙️ Settings',
+  'wiz_bad_price': '⚠️ Not a valid number. Send just the number, without the unit. Example: 6500000',
   'own_order_note': '📌 This is your own order — manage it from “My orders”.',
   'fee_short': 'fee',
-  'float_tag': 'Live rate',
+  'float_tag': 'Market rate',
   'chat_btn': '💬 Turn chat ON',
   'chat_off_btn': '💬 Turn chat OFF',
   'chat_turned_on': '💬 Chat is ON — your messages go to the counterparty anonymously. Turn it OFF anytime.',
-  'chat_turned_off': '🔇 Chat ended. Tap "💬 Chat" again anytime.',
+  'chat_turned_off': '🔇 Chat is off. Tap "💬 Turn chat ON" again anytime.',
   'chat_off_notice': '🔇 Chat was turned OFF by the counterparty. Either of you can turn it back ON.',
-  'chat_note': '💬 Send a message (anonymous, goes to your counterparty):',
   'partner_gone': '⚠️ Trade canceled — the seller never locked the sats in time.',
   'order_back_sell': '♻️ The trade fell through and your order is back on the market. Wait for a new buyer.',
   'order_back_buy': '♻️ The trade fell through and your order is back on the market. Wait for a new seller.',
   'lock_timeout_self': '⏰ Trade canceled — the sats were never locked within the time limit.',
-  'fiat_warn': 'Ⱄ The buyer hasn\'t confirmed payment for 2 hours.\nIf you both agree tap "🔄 Cancel", or wait / open a dispute.',
-  'auto_dispute': '⚖️ 24h passed without release — case automatically sent to the admin.',
-  'lock_btn': '🔒 Lock them',
-  'lock_yes': '🔒 Yes, lock',
+  'fiat_warn': '⏰ The buyer hasn\'t tapped "I paid" for 2 hours.\nIf you both agree tap "🔄 Cancel trade", or wait / tap "⚖️ Report a problem".',
+  'auto_dispute': '⚖️ 24 hours passed and the seller has not sent the sats yet.\n\nThe report went to the admin automatically — they will review and decide soon.',
+  'lock_btn': '🔒 Lock the sats with the bot',
+  'lock_yes': '✅ Yes, lock {amt} sats',
   'fiat_btn': '✅ I paid',
-  'dispute_btn': '⚖️ Dispute',
+  'dispute_btn': '⚖️ Report a problem',
   'cancel': '❌ Cancel',
   'skip': 'Skip',
-  'market': 'Order',
+  'market': 'Market',
   'new_order': '➕ New order',
   'my_orders': '🧾 My orders',
   'guide': '❓ Guide',
   'back_p2p': '« P2P',
+  'orders_channel': '📢 Orders channel',
   'back_menu': '« Menu',
-  'take': '🤝 Take',
-  'take_yes': '✅ Yes, take it',
+  'take': '🤝 Accept',
+  'take_yes': '✅ Yes, start',
   'my_cancel': 'Cancel',
   'side_sell': '💸 Sell',
   'side_buy': '🛒 Buy',
   'seller': 'Seller',
   'buyer': 'Buyer',
   'tos_ok': '✅ I accept',
-  'chat_off': '🔇 This trade chat is closed.',
-  'timeout_generic': '⏰ Timeout',
-  'of': 'of',
   'room_head': '🤝 Trade #{id} — {role}',
+  'room_peer_stats': '👤 Counterparty: {stats}',
   'price_l': '🏷 Price',
   'amount_l': '💰 Amount',
   'st_canceled': '⛔️ Trade canceled.',
   # ---- item 23 migrations (single-literal sites: same bytes in both packs) ----
-  'timer_lock_wait': '⏱ Lock timeout: {m}m {s}s remaining',
-  'timer_lock_expired': '⏰ Lock timeout expired',
-  'timer_locked': '⏱ Buyer fiat timeout in {rm}m',
-  'timer_locked_over': '⏰ Deadline passed ({em}m) — seller may request a dispute; no automatic refund',
-  'timer_fiat': '⏱ Time since fiat: {eh}h | Release timeout in {rh}h',
+  'dur_m': '{m}m',
+  'dur_h': '{h}h',
+  'dur_hm': '{h}h {m}m',
+  'timer_lock_wait': '⏱ The seller has {m}m {s}s to lock the sats',
+  'timer_lock_expired': '⏰ Time to lock the sats is over',
+  'timer_locked': '⏱ The buyer has {left} to pay',
+  'timer_locked_over': '⏰ Payment time is over ({gone}) — the seller can tap "⚖️ Report a problem"; nothing is refunded automatically',
+  'timer_fiat': '⏱ Time since "I paid": {gone} | The seller has {left} to send the sats',
   'card_sell': '💸 Selling sats',
   'card_buy': '🛒 Buying sats',
   'rate_market': '📈 Market rate ({src_name}){prem_tag}',
   'amount_sats': '🪙 {amount} sats',
   'amount_fiat': '💵 {amount} {fiat} {flag}',
   'chat_relay_msg': '💬 #{tid}\n{text}',
+  'fwd_mark': '↩️ forwarded',
   # item 23 migrations — en wording restored in the UI/UX pass (decision #8 lifted)
   'msg_sent': '✅ Sent',
   'msg_fail': '⚠️ Could not send — try again',
   'rate_saved': '⭐ Saved',
-  'username_nudge': '⚠️ Set a Telegram username to use P2P (Telegram Settings → Username).',
+  'username_nudge': '💡 (Optional) A Telegram username makes you easier to identify in problem reports.',
   'banned_answer': '🚫 Your access to P2P is banned.',
   'testing_answer': '⚠️ P2P is in testing mode.',
   'expired_channel': '⏳ Expired',
   'expired_notify': '⏳ Order #{id} timed out and was removed from the market.',
   'refunded_channel': '↩️ Refunded',
-  'done_channel': '✅ Order #{tid} completed successfully\n🪙 {sats} sats traded for {fiat} {unit}',
+  'done_channel': '✅ Order #{tid} completed\n\n🪙 {sats} sats traded for {fiat} {unit}',
   'done_channel_noamt': '🪙 {sats} sats traded',
   'done_channel_mark': '✅ Done',
   'p2p_btn_active': '({n} active)',
-  'ttl_ask': '⏳ How long should the order stay on the market?',
+  'p2p_btn': '🤝 Trade',
   'ttl_12h': '12h',
   'ttl_24h': '24h',
   'ttl_2d': '2 days',
-  'ttl_line': '\n⏳ Expires in: {label}',
+  'ttl_btn': '⏱ Order expires in {label} — tap to change',
   # ---- UI/UX pass: card/room literals moved into the pack ----
-  'timer_fiat_over': '⏰ Release deadline passed ({eh}h) — release the sats or open a dispute',
+  'timer_fiat_over': '⏰ Confirm time is over ({gone}) — tap "✅ Got it — send the sats" or "⚖️ Report a problem"',
   'fixed_price_line': '🏷 At {price} {fiat}',
   'mf_all': 'All', 'mf_sell': '💸 Sell', 'mf_buy': '🛒 Buy',
   'card_own': '📌 This is your own order',
-  'take_sell_order': '🛒 Buy sats', 'take_buy_order': '💸 Sell sats',
+  'take_sell_order': '🤝 Continue in the bot', 'take_buy_order': '🤝 Continue in the bot',
   'stats_word': 'trades',
-  'stats_hist': '👤 {trades} successful trades in {days} days',
+  'stats_hist': '{trades} successful trades',
+  'stats_new': 'New user',
   'prem_custom': '✍️ Custom',
-  'rate_line': '📈 Rate: {src}{ptag}',
-  # live-rate price line: the actual fiat value of the sats, computed at
-  # render — label on its own line, then flag + amount + currency code;
-  # premium/source live on the 📈 rate line, not here
+  'rate_line': '📈 Market rate: {src}{ptag}',
+  # trade-room price line: the STRUCK price of the sats from the stored fields
+  # — label on its own line, then flag + amount + currency code; the premium
+  # and source live on the 📈 rate line, not here
   'live_price_line': '🏷 Live price:\n{flag} {fiat} {code}',
   'live_price_norate': '🏷 Live price: {sats} sats (rate unavailable right now)',
+  # order price line (channel AND in-bot cards, stage C2): the FULL rate spec
+  # — source word, signed premium tag and the render-time value in the
+  # LISTING's currency on one line (viewer cards used to keep the two-line
+  # live_price_line shape in the viewer's own currency)
+  'rate_src_yadio': 'yadio.io',
+  'channel_rate_line': '📈 {src}{ptag} · 🏷 {flag} {fiat} {code}',
  },
 }
 
@@ -1199,12 +1204,6 @@ async def _auto_send_fee(tid):
 # Attribution of an incoming Spark address payment is unproven (amount, timing,
 # intent, or an equal payment ID prove nothing). Receipts are never matched to
 # a trade or refunded on guessed evidence — see P2P_RECONCILIATION_BLOCKER.md.
-
-async def _handle_escrow_receive(amount, pid):
-    logging.warning(f'p2p escrow receive {pid} ({amount}s): identity unverified; held')
-    await notify(_bot().client, admin_id(),
-                 f'⚠️ p2p: escrow received {amount} sats ({pid}); sender identity unverified — manual resolution required')
-
 
 def _event_value(value):
     return str(value or '').upper().rsplit('.', 1)[-1]
@@ -1903,6 +1902,24 @@ def _btn(label, data):
     return Button.inline(label, data.encode() if isinstance(data, str) else data)
 
 
+def _url_btn(label, url):
+    """A link button: Telegram opens the URL, the bot gets no callback."""
+    from telethon import Button
+    return Button.url(label, url)
+
+
+
+def _dur(uid, secs):
+    """A room timer the way one reads it — «۱ ساعت و ۵۳ دقیقه» / '1h 53m',
+    minutes alone below the hour. Rounded DOWN: a deadline is never shown
+    longer than it really is."""
+    h, m = divmod(int(max(0, secs) // 60), 60)
+    if h and m:
+        return T(uid, 'dur_hm', h=h, m=m)
+    if h:
+        return T(uid, 'dur_h', h=h)
+    return T(uid, 'dur_m', m=m)
+
 
 def get_stage_timer_text(uid, tr):
     st = tr['stage']
@@ -1920,22 +1937,18 @@ def get_stage_timer_text(uid, tr):
         locked_at = tr.get('locked_at') or tr.get('updated') or tr.get('created') or now
         elapsed = int(now - locked_at)
         rem = FIAT_TIMEOUT_SECS - elapsed
-        em = elapsed // 60
         if rem > 0:
-            rm = rem // 60
-            return T(uid, 'timer_locked', rm=rm)
+            return T(uid, 'timer_locked', left=_dur(uid, rem))
         else:
-            return T(uid, 'timer_locked_over', em=em)
+            return T(uid, 'timer_locked_over', gone=_dur(uid, elapsed))
     elif st == ST_FIAT:
         fiat_at = tr.get('fiat_at') or tr.get('updated') or now
         elapsed = int(now - fiat_at)
         rem = RELEASE_TIMEOUT_SECS - elapsed
-        eh = elapsed // 3600
         if rem > 0:
-            rh = rem // 3600
-            return T(uid, 'timer_fiat', eh=eh, rh=rh)
+            return T(uid, 'timer_fiat', gone=_dur(uid, elapsed), left=_dur(uid, rem))
         else:
-            return T(uid, 'timer_fiat_over', eh=eh)
+            return T(uid, 'timer_fiat_over', gone=_dur(uid, elapsed))
     return ''
 
 
@@ -1945,6 +1958,10 @@ def room_text(uid, tr, stage_note=None):
     role = T(uid, 'you_are_seller') if uid == tr['seller'] else T(uid, 'you_are_buyer')
     method = f"\n💳 {tr['method']}" if tr.get('method') else ''
     head = T(uid, 'room_head', id=tr['id'], role=role)
+    # the counterparty's reputation (owner 2026-11-23): each party sees the
+    # other side's star rating / history right under the head, in every stage.
+    other = tr['buyer'] if uid == tr['seller'] else tr['seller']
+    peer_line = T(uid, 'room_peer_stats', stats=maker_stats_line(uid, other))
     fee_line = (f' (+{fmt(tr["fee"])} {T(uid, "fee_short")})'
                 if uid == tr['seller'] else '')
     amount_line = T(uid, 'amount_sats', amount=fmt(tr['sats'])) + fee_line
@@ -1973,8 +1990,13 @@ def room_text(uid, tr, stage_note=None):
         _p = tr.get('premium')
         _ptag = f' ({_p:+g}%)' if _p else ''
         rate_line = f'\n{T(uid, "rate_line", src=_src, ptag=_ptag)}'
+    # FA blank-line rhythm (owner layout rule, like the take-confirmation's
+    # {gap}{maker_stats_line}): blank line before the 👤 block — from head's
+    # \n\n — and a gap after it in FA so it stands as its own block.
+    gap = '\n' if fa else ''
     lines = (
         f'{head}\n\n'
+        f'{peer_line}{gap}\n'
         f'{amount_line}\n'
         f'{deal_line}{rate_line}{method}\n\n'
     )
@@ -1988,6 +2010,34 @@ def room_text(uid, tr, stage_note=None):
     return text
 
 
+def deal_parts(uid, tr):
+    """(amount, fiat word) the buyer pays on this trade — the room's 🏷 line
+    as prose: the order's fiat amount, else the struck live-rate price, else
+    the stored price text. The fiat word is '' when that text already carries
+    its own unit, so a sentence never says «تومان toman»."""
+    o = (_one('SELECT fiat_amount, fiat_code FROM orders WHERE id=?',
+              (tr['order_id'],)) if tr.get('order_id') else None)
+    code = (o.get('fiat_code') if o else None) or 'IRT'
+    if o and o.get('fiat_amount'):
+        return f'{int(o["fiat_amount"]):,}', fiat_word(uid, code)
+    if tr.get('rate_used'):
+        val = tr.get('fiat_final')
+        if val is None:
+            val = tr['sats'] / 100_000_000 * tr['rate_used'] * (1 + (tr.get('premium') or 0) / 100.0)
+        word = (fiat_word(uid, code) if o
+                else ('تومان' if tr['rate_used'] >= 1_000_000 else 'USD'))
+        return _fmt_fiat_val(val), word
+    price = (tr.get('price') or '').strip()
+    bare = price.replace(',', '').replace(' ', '').isdigit()
+    return price, (fiat_word(uid, code) if bare else '')
+
+
+def _deal_amount(uid, tr):
+    """'{amount} {fiat}' for the templates that name what the buyer pays."""
+    amount, fiat = deal_parts(uid, tr)
+    return f'{amount} {fiat}'.strip()
+
+
 def stage_note_for(uid, tr):
     st = tr['stage']
     if st == ST_LOCKING:
@@ -1995,18 +2045,25 @@ def stage_note_for(uid, tr):
             return T(uid, 'lock_held')
         la = lock_amount_of(tr)
         if la is not None and uid == tr['seller'] and int(tr.get('safety_version') or 0) >= 2:
-            return T(uid, 'st_locking') + '\n' + T(uid, 'lock_amount_note', amt=fmt(la))
+            return T(uid, 'st_locking') + '\n' + T(
+                uid, 'lock_amount_note', amt=fmt(la), amt_main=fmt(tr['sats']),
+                fee=fmt(tr['fee']), uniq=fmt(la - tr['sats'] - tr['fee']))
         return T(uid, 'st_locking')
     if st == ST_LOCKED:
-        return T(uid, 'st_locked') + '\n' + (
-            T(uid, 'locked_buyer') if uid == tr['buyer'] else T(uid, 'locked_seller'))
+        if uid != tr['buyer']:
+            return T(uid, 'st_locked') + '\n' + T(uid, 'locked_seller')
+        # the payment method is optional since the short wizard: without one
+        # the buyer has to ask the seller for it instead of reading it above
+        line = 'locked_buyer' if tr.get('method') else 'locked_buyer_nomethod'
+        return T(uid, 'st_locked') + '\n' + T(uid, line, amount=_deal_amount(uid, tr))
     if st == ST_FIAT:
-        return T(uid, 'st_fiat') + '\n' + (
-            T(uid, 'fiat_seller') if uid == tr['seller'] else T(uid, 'st_fiat_buyer'))
+        if uid != tr['seller']:
+            return T(uid, 'st_fiat') + '\n' + T(uid, 'st_fiat_buyer')
+        return T(uid, 'st_fiat') + '\n' + T(uid, 'fiat_seller', amount=_deal_amount(uid, tr))
     if st == ST_PAYOUT:
         return T(uid, 'st_payout')
     if st == ST_REFUND:
-        return T(uid, 'st_payout')
+        return T(uid, 'st_refunding')
     if st == ST_INVALIDATED:
         return T(uid, 'trade_notice_invalidated', id=tr['id'])
     if st == ST_DONE:
@@ -2025,7 +2082,8 @@ def room_buttons(uid, tr, confirm=None):
     st = tr['stage']
     rows = []
     if confirm == 'lock' and uid == tr['seller']:
-        rows.append([_btn(T(uid, 'lock_yes').format(amt=fmt(lock_amount_of(tr) or (tr['sats'] + tr['fee']))),
+        rows.append([_btn(T(uid, 'lock_yes',
+                             amt=fmt(lock_amount_of(tr) or (tr['sats'] + tr['fee']))),
                           f'p2p:lockgo:{tr["id"]}'),
                      _btn('«', f'p2p:room:{tr["id"]}')])
     elif confirm == 'fiat' and uid == tr['buyer']:
@@ -2052,18 +2110,21 @@ def room_buttons(uid, tr, confirm=None):
                 rows.append([_btn(T(uid, 'chat_off_btn'), f'p2p:chat:{tr["id"]}')])
             else:
                 rows.append([_btn(T(uid, 'chat_btn'), f'p2p:chat:{tr["id"]}')])
-        if st in (ST_DONE, ST_REFUNDED):
-            # settled: offer to close your side of the room (one-way, like _cb_close)
-            col = 'chat_off_seller' if uid == tr['seller'] else 'chat_off_buyer'
-            if not tr.get(col):
-                rows.append([_btn(T(uid, 'room_close'), f'p2p:close:{tr["id"]}')])
-        # dispute available in every live stage (incl. payout/refund)
-        if st in (ST_LOCKING, ST_LOCKED, ST_FIAT, ST_PAYOUT, ST_REFUND):
-            if st in (ST_LOCKING, ST_LOCKED, ST_FIAT):
-                rows.append([_btn(T(uid, 'cx_btn'), f'p2p:cx:{tr["id"]}'),
-                             _btn(T(uid, 'dispute_btn'), f'p2p:dsp:{tr["id"]}')])
-            else:
-                rows.append([_btn(T(uid, 'dispute_btn'), f'p2p:dsp:{tr["id"]}')])
+        if st in (ST_DONE, ST_REFUNDED) and not _room_shut(tr):
+            # settled: offer to close the trade window (both sides at once,
+            # one-way — _cb_close)
+            rows.append([_btn(T(uid, 'room_close'), f'p2p:close:{tr["id"]}')])
+        # «مشکل دارم» from the lock on (incl. payout/refund). While the trade
+        # still waits for the lock nothing is in the bot's hands: there is
+        # nothing to report yet, and a seller who stalls is cancelled, not
+        # reported (open_dispute refuses that stage anyway).
+        if st == ST_LOCKING:
+            rows.append([_btn(T(uid, 'cx_btn'), f'p2p:cx:{tr["id"]}')])
+        elif st in (ST_LOCKED, ST_FIAT):
+            rows.append([_btn(T(uid, 'cx_btn'), f'p2p:cx:{tr["id"]}'),
+                         _btn(T(uid, 'dispute_btn'), f'p2p:dsp:{tr["id"]}')])
+        elif st in (ST_PAYOUT, ST_REFUND):
+            rows.append([_btn(T(uid, 'dispute_btn'), f'p2p:dsp:{tr["id"]}')])
     if st == ST_DISPUTED and not confirm:
         rows.append([_btn(T(uid, 'dispute_btn'), f'p2p:dsp:{tr["id"]}')])
     rows.append([_btn(T(uid, 'back_p2p'), 'p2p:home')])
@@ -2101,7 +2162,7 @@ async def channel_status(oid, status_line, delete=False):
             await b.client.delete_messages(P2P_LIST_CHANNEL, o['channel_msg'])
             _exec('UPDATE orders SET channel_msg=NULL WHERE id=?', (oid,))
             return True
-        card = await order_card(0, o, channel=True)
+        card = await order_card(0, o)
         await b.client.edit_message(P2P_LIST_CHANNEL, o['channel_msg'],
                                     f'{status_line}\n\n{card}',
                                     buttons=None, parse_mode='html')
@@ -2119,7 +2180,7 @@ async def channel_repost(oid):
         if not o or o.get('status') != 'open' or not P2P_LIST_CHANNEL:
             return
         b = _bot()
-        card = await order_card(o['maker'], o, channel=True)
+        card = await order_card(o['maker'], o)
         card = '\n'.join(l for l in card.split('\n')
                          if 'مال خودته' not in l and 'own order' not in l.lower())
         if o['side'] == 'sell':
@@ -2206,19 +2267,24 @@ def schedule_done_announce(tid):
 
 async def audit(client, tid, event, extra=''):
     """Append-only trade/order audit line to the bot's backup channel.
-    tid=0 → order-level event (details then come via `extra`)."""
+    tid=0 → order-level event (details then come via `extra`).
+    Sent as HTML: every interpoland that can carry user text (`event`
+    labels built from ids, dispute/ban reasons in `extra`, the price) goes
+    through _h() — a bare `<` used to make Telegram reject the whole line
+    and the audit entry was lost (only a warning in the log)."""
     try:
         b = _bot()
         tr = get_trade(tid) if tid else None
         ts = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        ev, ex = _h(str(event)), (_h(str(extra)) if extra else '')
         if tr:
-            text = (f'🤝 P2P #{tid} · {event}\n'
+            text = (f'🤝 P2P #{tid} · {ev}\n'
                     f'💰 {tr["sats"]}+{tr["fee"]}s · 🏷 {_h(str(tr["price"]))}\n'
                     f'👤 buyer {user_link(tr["buyer"])} · seller {user_link(tr["seller"])}\n'
                     f'📌 stage: {tr["stage"]}\n'
-                    f'🕒 {ts}{chr(10) + extra if extra else ""}')
+                    f'🕒 {ts}{chr(10) + ex if ex else ""}')
         else:
-            text = f'🤝 P2P · {event}\n🕒 {ts}{chr(10) + extra if extra else ""}'
+            text = f'🤝 P2P · {ev}\n🕒 {ts}{chr(10) + ex if ex else ""}'
         # The service env does not export BACKUP_CHANNEL_ID (the bot modules
         # hardcode it); falling back to the running module's constant keeps
         # audit aimed at the same channel the bot's own backup writes to.
@@ -2307,6 +2373,20 @@ def fiat_word(uid, fiat):
     return 'تومان' if (fiat or '').upper() in ('IRT', 'IRR') else (fiat or 'USD')
 
 
+def fixed_price_line(uid, price_text, code):
+    """The 🏷 line of a fixed-price card (order card and review card): the
+    stored price text, or «—» when there is none. The fiat word follows the
+    price only while the stored price is a bare number: fiat-amount orders
+    and older free-text orders store «5,000,000 تومان» as their price text,
+    and the unit must not be printed twice («تومان تومان»)."""
+    text = str(price_text or '').strip()
+    if not text:
+        return T(uid, 'fixed_price_line', price='—', fiat='').strip()
+    bare = text.replace(',', '').replace(' ', '').isdigit()
+    return T(uid, 'fixed_price_line', price=_h(text),
+             fiat=fiat_word(uid, code) if bare else '').strip()
+
+
 def float_sats(fiat_amount, premium, rate):
     """sats for a floating order at take time. fiat_amount in Toman,
     premium percent (-… to +…), rate = fiat per 1 BTC."""
@@ -2338,37 +2418,56 @@ def _live_price_txt(uid, fiat_val, code):
              flag=FIAT_FLAGS.get(code, '💱'))
 
 
-async def live_price_line(uid, sats, premium, list_code=None, fallback=None):
-    """The live-price line («🏷 Live price» / «🇮🇷 489,230 IRT») — the actual
-    fiat value of a live-rate order, computed at RENDER time (never a cached
-    figure). Viewer cards resolve the viewer's saved trade currency via
-    bot_fiat_rate; channel posts pass list_code so the public card computes
-    in the listing's currency, like the rest of the channel rendering.
+def order_fiat_code(o):
+    """The currency an ORDER is listed in — the one its live price is computed
+    and shown in, whoever reads the card (legacy rows without a code are toman)."""
+    return ((o.get('fiat_code') if o else None) or 'IRT').upper()
+
+
+async def live_price_line(uid, sats, premium, list_code, fallback=None):
+    """The price line of a live-rate ORDER («📈 yadio.io (+1%) · 🏷 🇮🇷 494,122,704 IRT»)
+    — the actual fiat value of the sats, computed at RENDER time (never a cached
+    figure) in the LISTING's currency (``list_code`` = the order's fiat code),
+    carrying the FULL rate spec: source word + signed premium tag + the value on
+    one line (owner 2026-11: a listing must never hide where the rate came from).
+    Stage C2: the listing currency is the ONLY input. An IRT order used to show
+    «🇺🇸 0.01 USD» to a reader whose saved trade currency was USD, because the
+    in-bot cards resolved bot_fiat_rate(uid) — no render site may fall back to
+    the viewer's currency any more, so ``list_code`` is required. The trade
+    room is the one place that does not come through here: it shows the STRUCK
+    price from the stored fields (_live_price_txt).
     A failed rate fetch renders a clean no-number line — or ``fallback``
     (the stored price line) when the caller has evidence to show instead."""
-    if list_code:
-        rate, code = await bot_fiat_rate_for(list_code)
-    else:
-        rate, code = await bot_fiat_rate(uid)
+    rate, code = await bot_fiat_rate_for(list_code)
     if not rate or rate <= 0 or not code:
         return fallback if fallback is not None else T(uid, 'live_price_norate', sats=fmt(sats))
     prem = premium or 0
     val = sats / 100_000_000 * rate * (1 + prem / 100.0)
-    return _live_price_txt(uid, val, code)
+    # yadio-backed codes (IRT/IRR) name the source, other codes get the
+    # bot-rate word; the premium keeps its sign, embedded with LRM only (no
+    # ZWNJ) so it survives the RTL line intact
+    src = (T(uid, 'rate_src_yadio') if code in ('IRT', 'IRR')
+           else T(uid, 'float_tag'))
+    ptag = f' (\u200e{prem:+g}%)' if prem else ''
+    return T(uid, 'channel_rate_line', src=src, ptag=ptag,
+             flag=FIAT_FLAGS.get(code, '💱'), fiat=_fmt_fiat_val(val),
+             code=code)
 
 
 async def _take_confirm_text(uid, o):
     """Shared take-confirmation card (inline Take button + channel deep
-    link): sats-based live-rate orders show the computed fiat price,
-    everything else keeps the stored price line. A failed rate fetch falls
-    back to the STORED price line — never a wrong number, never a blank.
+    link): sats-based live-rate orders show the computed fiat price in the
+    ORDER's currency (order_fiat_code) with its rate source, everything else
+    keeps the stored price line. A failed rate fetch falls back to the STORED
+    price line — never a wrong number, never a blank.
     FA puts each label on its own line with the value below (owner
     2026-11-20): blank line after the side header and before the 👤 line."""
     fa = lang_of(uid) == 'fa'
     gap = '\n' if fa else ''
     method = f'\n💳 {T(uid, "method_l")}: {o["method"]}' if o.get('method') else ''
     stored = label_val(uid, 'price_l', o['price'])
-    price = (await live_price_line(uid, o['sats'], o.get('premium'), fallback=stored)
+    price = (await live_price_line(uid, o['sats'], o.get('premium'),
+                                   list_code=order_fiat_code(o), fallback=stored)
              if _is_sats_float(o) else stored)
     amount = label_val(uid, 'amount_l', f'{fmt(o["sats"])} {sats_word(uid)}')
     return (f'{T(uid, "take_confirm")}\n\n'
@@ -2393,14 +2492,17 @@ async def save_rating(client, rater, ratee, tid, stars):
         return False
     _exec('INSERT INTO ratings (trade_id, rater, ratee, stars, at) VALUES (?,?,?,?,?)',
           (tid, rater, ratee, stars, time.time()))
-    key = (tid, rater)
-    loc = _rate_msgs.pop(key, None)
+    # the prompt's location stays: the close row it shows now has to be
+    # editable away when the room shuts (_cb_close)
+    loc = _rate_msgs.get((tid, rater))
     if loc:
         try:
             tg = getattr(client, 'client', client)   # bot wrapper → telethon
-            # silent confirm: edit the ask-message only — no new message
+            # silent confirm: edit the ask-message only — no new message. The
+            # close-room button appears now: it follows the rating, it never
+            # sits beside the ask (stage C2 item 6)
             await tg.edit_message(loc[0], loc[1], T(rater, 'rate_saved'),
-                                  buttons=None)
+                                  buttons=_after_rate_rows(tid, rater, get_trade(tid)))
             return True
         except Exception as e:
             logging.debug(f'p2p rate edit {rater}: {e}')
@@ -2408,29 +2510,26 @@ async def save_rating(client, rater, ratee, tid, stars):
 
 
 def maker_stats(maker_id):
-    """(completed trades, days since first order) for a maker."""
+    """Completed trades of a user (the history behind an unrated reputation)."""
     done = _one("SELECT COUNT(*) AS c FROM trades WHERE (buyer=? OR seller=?) "
                 "AND stage='done'", (maker_id, maker_id))
-    first = _one("SELECT MIN(created) AS t FROM orders WHERE maker=?", (maker_id,))
-    days = 0
-    if first and first['t']:
-        days = max(1, int((time.time() - first['t']) // 86400) + 1)
-    return (done['c'] if done else 0), days
+    return done['c'] if done else 0
 
 
 FIAT_FLAGS = {'IRT': '🇮🇷', 'IRR': '🇮🇷', 'USD': '🇺🇸', 'EUR': '🇪🇺',
               'TRY': '🇹🇷', 'AED': '🇦🇪', 'GBP': '🇬🇧', 'RUB': '🇷🇺'}
 
 
-async def order_card(uid, o, pos=None, total=None, channel=False):
+async def order_card(uid, o, pos=None, total=None):
     """Order card (market browse, publish echo, channel listing). Sats-based
     live-rate orders price the sats in fiat at RENDER time so the reader
-    always sees the actual number: in-bot cards use the viewer's trade
-    currency, channel posts (channel=True) the listing's currency."""
+    always sees the actual number — in the LISTING's currency (stage C2: never
+    the viewer's saved currency), with the full rate spec (source + premium +
+    value) on the price line, in the channel and in the bot alike."""
     fa = lang_of(uid) == 'fa'
     is_float = o.get('price_mode') == 'float'
     prem = o.get('premium') or 0
-    code = (o.get('fiat_code') or 'IRT').upper()
+    code = order_fiat_code(o)
     fw = fiat_word(uid, code)
     flag = FIAT_FLAGS.get(code, '💱')
     src_name = 'yadio.io' if code in ('IRT', 'IRR') else 'bot'
@@ -2450,11 +2549,10 @@ async def order_card(uid, o, pos=None, total=None, channel=False):
     elif is_float:
         # sats-based: sats exact; price the sats in fiat at the live rate
         amount = T(uid, 'amount_sats', amount=fmt(o["sats"]))
-        price = await live_price_line(uid, o['sats'], prem,
-                                      list_code=code if channel else None)
+        price = await live_price_line(uid, o['sats'], prem, list_code=code)
     else:
         amount = T(uid, 'amount_sats', amount=fmt(o["sats"]))
-        price = T(uid, 'fixed_price_line', price=_h(str(o["price"])), fiat=fw)
+        price = fixed_price_line(uid, o["price"], code)
 
     method = f'\n{T(uid, "method_l")}: {_h(str(o["method"]))}' if o.get('method') else ''
     stats = f'\n{maker_stats_line(uid, o["maker"])}'
@@ -2476,14 +2574,36 @@ async def order_card(uid, o, pos=None, total=None, channel=False):
 
 
 def maker_stats_line(uid, maker_id):
+    """A user's reputation line, short (owner, stage C2): rated → ⭐ avg (n
+    trades); traded but unrated → n successful trades; never traded → New
+    user. The unrated line used to be a sentence with the days since the
+    first order («کاربر در 0 روز 0 معامله موفق داشته») — dropped."""
     avg, n = rating_stats(maker_id)
     if n:
         return f'⭐ {avg} ({n} {T(uid, "stats_word")})'
-    trades, days = maker_stats(maker_id)
-    return T(uid, 'stats_hist', trades=trades, days=days)
+    trades = maker_stats(maker_id)
+    return T(uid, 'stats_hist', trades=trades) if trades else T(uid, 'stats_new')
 
 
-def market_buttons(uid, orders, idx, filt):
+async def channel_link(client):
+    """Join link of the public orders channel, for the «کانال سفارش‌ها» button
+    (stage C2 item 7, stage C4). Never raises, never asks Telegram.
+
+    P2P_CHANNEL_LINK in the process environment wins (the owner's override,
+    read live). Else the module constant P2P_CHANNEL_LINK — the canonical
+    invite link the owner supplied. `client` is unused: the entity lookup and
+    the private t.me/c fallback are gone; the signature stays so the home and
+    market callers keep their `await channel_link(client)`.
+    """
+    raw = (os.getenv('P2P_CHANNEL_LINK') or '').strip()
+    if raw:
+        if raw.startswith('@'):
+            raw = f't.me/{raw[1:]}'
+        return raw if '://' in raw else f'https://{raw}'
+    return P2P_CHANNEL_LINK
+
+
+def market_buttons(uid, orders, idx, filt, link=None):
     is_own = bool(orders) and orders[idx]['maker'] == uid
     rows = []
     if orders:
@@ -2497,6 +2617,9 @@ def market_buttons(uid, orders, idx, filt):
     if len(orders) > 1:
         rows.append([_btn('⬅️', f'p2p:mprev:{idx}:{filt}'),
                      _btn('➡️', f'p2p:mnext:{idx}:{filt}')])
+    if link:
+        # the public list this order also sits in (stage C2 item 7)
+        rows.append([_url_btn(T(uid, 'orders_channel'), link)])
     rows.append([_btn(T(uid, 'back_p2p'), 'p2p:home')])
     return rows
 
@@ -2507,14 +2630,16 @@ async def show_market(client, uid, filt='all', idx=0, edit_event=None, uid_view=
         orders = _rows("SELECT * FROM orders WHERE status='open' AND maker=? ORDER BY id DESC", (uid,))
     else:
         orders = market_orders(filt)
+    link = await channel_link(client)
     if not orders:
         text = f'🌐 {T(uid, "market")}\n\n{T(uid, "order_none")}'
         buttons = [[_btn(T(uid, 'new_order'), 'p2p:new')],
+                   [_url_btn(T(uid, 'orders_channel'), link)],
                    [_btn(T(uid, 'back_p2p'), 'p2p:home')]]
     else:
         idx = max(0, min(idx, len(orders) - 1))
         text = await order_card(uid, orders[idx], idx, len(orders))
-        buttons = market_buttons(uid, orders, idx, filt)
+        buttons = market_buttons(uid, orders, idx, filt, link)
     if edit_event is not None:
         await edit_event.edit(text, buttons=buttons)
     else:
@@ -2538,11 +2663,11 @@ async def _wiz_premium_done(client, uid, prem):
     w = _wiz.get(uid) or {}
     w['premium'] = prem
     if w.get('price_mode') == 'float':
-        w['step'] = 'method'
+        w['step'] = 'review'
         _wiz[uid] = w
         return ''   # rate is read at take time
     if w.get('unit') == 'sats' or not w.get('fiat_amount'):
-        w['step'] = 'method'
+        w['step'] = 'review'
         _wiz[uid] = w
         return ''
     # toman+fixed: resolve sats NOW from rate + premium
@@ -2552,7 +2677,7 @@ async def _wiz_premium_done(client, uid, prem):
     if not rate:
         _wiz[uid] = w
         return None   # step stays 'premium' so the retry lands here again
-    w['step'] = 'method'
+    w['step'] = 'review'
     w['fiat_code'] = rate_fiat
     w['sats'] = float_sats(w['fiat_amount'], prem, rate)
     w['fee'] = fee_for(w['sats'])
@@ -2562,11 +2687,69 @@ async def _wiz_premium_done(client, uid, prem):
              prem=(f'+{prem:g}' if prem >= 0 else f'{prem:g}'))
 
 
+def _wiz_fiat_word(uid):
+    """Fiat word on the wizard's buttons and prompts: the user's SAVED trade
+    currency — no rate lookup just to print a word."""
+    try:
+        return fiat_word(uid, _bot().get_user_fiat(uid))
+    except Exception:
+        return fiat_word(uid, None)
+
+
+def _wiz_fiat_code(uid):
+    """Currency CODE a sats-side draft takes at its fixed-price step: the
+    user's SAVED trade currency — the one the number he is about to type is
+    in. (The fiat-side steps take theirs from the rate lookup.)"""
+    try:
+        return (_bot().get_user_fiat(uid) or 'IRT').upper()
+    except Exception:
+        return 'IRT'
+
+
+def _wiz_verb(uid, side):
+    return T(uid, 'verb_sell') if side == 'sell' else T(uid, 'verb_buy')
+
+
+def _wiz_pmode_buttons(uid):
+    """Price-method screen: fixed / live rate as is / live rate + a percent.
+    `p2p:pmode:float` (the percent picker) keeps its payload bytes; the
+    no-percent choice is the newer `p2p:pmode:market`."""
+    return [[_btn(T(uid, 'price_fixed'), 'p2p:pmode:fixed')],
+            [_btn(T(uid, 'price_float'), 'p2p:pmode:market')],
+            [_btn(T(uid, 'price_float_pct'), 'p2p:pmode:float')],
+            [_btn(T(uid, 'cancel'), 'p2p:wcancel')]]
+
+
+def _wiz_cancel_row(uid):
+    """The one way out of every typed wizard prompt."""
+    return [[_btn(T(uid, 'cancel'), 'p2p:wcancel')]]
+
+
+async def _wiz_ask_amount(event, uid, w):
+    """Amount prompt of a fresh draft — in sats, or in the user's fiat when
+    he picked a fiat button (side and unit were chosen together)."""
+    fiat_unit = w.get('unit') == 'toman'
+    w['step'] = 'fiat_amount' if fiat_unit else 'amount'
+    w['_ts'] = time.time()
+    _wiz[uid] = w
+    if fiat_unit:
+        text = T(uid, 'wiz_fiat_amount', fiat=_wiz_fiat_word(uid),
+                 verb=_wiz_verb(uid, w.get('side')))
+    else:
+        text = T(uid, 'wiz_amount', verb=_wiz_verb(uid, w.get('side')))
+    await event.edit(text, buttons=_wiz_cancel_row(uid))
+
+
 async def wiz_start(client, uid, edit_event=None):
-    _wiz[uid] = {'step': 'side', '_ts': time.time()}
-    text = f'➕ {T(uid, "new_order")}\n\n{T(uid, "wiz_side")}'
-    buttons = [[_btn('💸 ' + T(uid, 'seller'), 'p2p:side:sell'),
-                _btn('🛒 ' + T(uid, 'buyer'), 'p2p:side:buy')],
+    # one screen for side + unit; the order TTL defaults to 24h and is
+    # changed on the review card (there is no TTL screen any more)
+    _wiz[uid] = {'step': 'side', 'ttl_secs': ORDER_TTLS[1][2], '_ts': time.time()}
+    fw = _wiz_fiat_word(uid)
+    text = T(uid, 'wiz_what')
+    buttons = [[_btn(T(uid, 'side_sell_sats'), 'p2p:side:sell'),
+                _btn(T(uid, 'side_buy_sats'), 'p2p:side:buy')],
+               [_btn(T(uid, 'side_sell_fiat', fiat=fw), 'p2p:side:sell:toman'),
+                _btn(T(uid, 'side_buy_fiat', fiat=fw), 'p2p:side:buy:toman')],
                [_btn(T(uid, 'cancel'), 'p2p:wcancel')]]
     if edit_event is not None:
         await edit_event.edit(text, buttons=buttons)
@@ -2591,8 +2774,7 @@ async def wiz_text(client, event, uid, text):
         except Exception:
             _r, _f = await bot_fiat_rate(uid)
             _fw = fiat_word(uid, _f)
-            await event.respond(T(uid, 'wiz_bad_fiat')
-                                .replace('تومان', _fw).replace('Toman', _fw))
+            await event.respond(T(uid, 'wiz_bad_fiat', fiat=_fw))
             return True
         w['fiat_amount'] = amt
         _wiz[uid] = w
@@ -2607,10 +2789,7 @@ async def wiz_text(client, event, uid, text):
         w['fee'] = fee_for(w['sats'])
         w['step'] = 'pmode'
         _wiz[uid] = w
-        await event.respond(T(uid, 'price_mode'), buttons=[
-            [_btn(T(uid, 'price_fixed'), 'p2p:pmode:fixed')],
-            [_btn(T(uid, 'price_float'), 'p2p:pmode:float')],
-            [_btn(T(uid, 'cancel'), 'p2p:wcancel')]])
+        await event.respond(T(uid, 'price_mode'), buttons=_wiz_pmode_buttons(uid))
         return True
     if step == 'amount':
         n = parse_sats(text)
@@ -2621,10 +2800,7 @@ async def wiz_text(client, event, uid, text):
         w['fee'] = fee_for(n)
         w['step'] = 'pmode'
         _wiz[uid] = w
-        await event.respond(T(uid, 'price_mode'), buttons=[
-            [_btn(T(uid, 'price_fixed'), 'p2p:pmode:fixed')],
-            [_btn(T(uid, 'price_float'), 'p2p:pmode:float')],
-            [_btn(T(uid, 'cancel'), 'p2p:wcancel')]])
+        await event.respond(T(uid, 'price_mode'), buttons=_wiz_pmode_buttons(uid))
         return True
     if step == 'sats_price':
         n = parse_sats(text)
@@ -2633,20 +2809,21 @@ async def wiz_text(client, event, uid, text):
             return True
         w['sats'] = n
         w['fee'] = fee_for(n)
-        w['step'] = 'method'
         _wiz[uid] = w
-        await event.respond(T(uid, 'wiz_method'),
-                            buttons=[[_btn(T(uid, 'skip'), 'p2p:skipmethod')]])
+        await wiz_review(client, event, uid)
         return True
     if step == 'price':
-        if len(text) > 120:
-            text = text[:120]
-        w['price'] = text
+        # digits only (Persian digits and separators accepted). The number is
+        # stored WITH its currency word, like a fiat-amount order: the trade
+        # window and the admin panels print the stored text as it is.
+        n = parse_sats(text)
+        if not n:
+            await event.respond(T(uid, 'wiz_bad_price'))
+            return True
+        w['price'] = f'{n:,} {fiat_word(uid, w.get("fiat_code") or "IRT")}'
         w['price_mode'] = 'fixed'
-        w['step'] = 'method'
         _wiz[uid] = w
-        await event.respond(T(uid, 'wiz_method'),
-                            buttons=[[_btn(T(uid, 'skip'), 'p2p:skipmethod')]])
+        await wiz_review(client, event, uid)
         return True
     if step == 'fiat_amount':
         try:
@@ -2654,7 +2831,7 @@ async def wiz_text(client, event, uid, text):
             if amt <= 0:
                 raise ValueError
         except Exception:
-            await event.respond(T(uid, 'wiz_bad_fiat'))
+            await event.respond(T(uid, 'wiz_bad_fiat', fiat=_wiz_fiat_word(uid)))
             return True
         w['fiat_amount'] = amt
         w['step'] = 'premium'
@@ -2671,23 +2848,12 @@ async def wiz_text(client, event, uid, text):
         if notice is None:
             await event.respond(T(uid, 'float_no_rate'))
             return True
-        if notice:
-            await event.respond(notice)
-        await event.respond(T(uid, 'wiz_method'),
-                            buttons=[[_btn(T(uid, 'skip'), 'p2p:skipmethod')]])
+        await wiz_review(client, event, uid, notice or None)
         return True
     if step == 'method':
         w['method'] = text[:80] if text else ''
-        w['step'] = 'ttl'
         _wiz[uid] = w
-        # expiry picker
-        t_text = T(uid, 'ttl_ask')
-        t_labels = [T(uid, 'ttl_12h'), T(uid, 'ttl_24h'), T(uid, 'ttl_2d')]
-        buttons = [[_btn(t_labels[0], f'p2p:ttl:{ORDER_TTLS[0][2]}'),
-                    _btn(t_labels[1], f'p2p:ttl:{ORDER_TTLS[1][2]}')],
-                   [_btn(t_labels[2], f'p2p:ttl:{ORDER_TTLS[2][2]}')],
-                   [_btn(T(uid, 'cancel'), 'p2p:wcancel')]]
-        await event.respond(t_text, buttons=buttons)
+        await wiz_review(client, event, uid)
         return True
     return False
 
@@ -2697,16 +2863,41 @@ ORDER_TTLS = [
     ('24 ساعت', '24h', 24 * 3600),
     ('2 روز', '2 days', 2 * 86400),
 ]
+_TTL_KEYS = ('ttl_12h', 'ttl_24h', 'ttl_2d')   # TXT label of each ORDER_TTLS row
 
 
-async def wiz_review(client, event, uid):
+def _wiz_ttl_btn(uid, w):
+    """Review-card TTL button: its LABEL is the draft's current TTL, its
+    payload picks the next one (12h → 24h → 2d → 12h)."""
+    secs = [r[2] for r in ORDER_TTLS]
+    if w.get('ttl_secs') not in secs:
+        w['ttl_secs'] = ORDER_TTLS[1][2]      # 24h — the wizard no longer asks
+    i = secs.index(w['ttl_secs'])
+    return _btn(T(uid, 'ttl_btn', label=T(uid, _TTL_KEYS[i])),
+                f'p2p:ttl:{secs[(i + 1) % len(secs)]}')
+
+
+def _wiz_price_disp(uid, w, mode):
+    """The `price` column text of a draft — the ONE place the review card and
+    wiz_publish both read it from."""
+    fw = fiat_word(uid, w.get('fiat_code') or 'IRT')
+    fiat_unit = w.get('unit') == 'toman' and w.get('fiat_amount')
+    if mode == 'float' and w.get('unit') == 'sats':
+        return f'{T(uid, "float_tag")} · {fmt(w["sats"])} {sats_word(uid)}'
+    if mode == 'float':
+        prem = w.get('premium') or 0
+        return (f'{int(w.get("fiat_amount") or 0):,} {fw} · '
+                f'{T(uid, "float_tag")} ({prem:+g}%)')
+    if fiat_unit:
+        # fiat manual price: price is the fiat amount (sats shown in مقدار)
+        return f'{int(w["fiat_amount"]):,} {fw}'
+    return w.get('price') or ''
+
+
+def _wiz_review_view(uid, note=None):
+    """(text, buttons) of the review card — check, adjust, publish: ONE screen."""
     w = _wiz.get(uid) or {}
     fa = lang_of(uid) == 'fa'
-    method = f'\n{T(uid, "method_l")}: {w.get("method")}' if w.get('method') else ''
-    ttl_row = next((r for r in ORDER_TTLS if r[2] == w.get('ttl_secs')), None)
-    ttl_line = (T(uid, 'ttl_line', label=ttl_row[0] if fa else ttl_row[1])
-                if ttl_row else '')
-
     mode = w.get('price_mode') or 'fixed'
     prem = w.get('premium') or 0
     code = (w.get('fiat_code') or 'IRT').upper()
@@ -2728,19 +2919,46 @@ async def wiz_review(client, event, uid):
         price = T(uid, 'rate_market', src_name=src_name, prem_tag=prem_tag)
     else:
         amount = T(uid, 'amount_sats', amount=fmt(w["sats"]))
-        price = T(uid, 'fixed_price_line', price=_h(str(w.get("price") or "—")), fiat=fw)
+        price = fixed_price_line(uid, _wiz_price_disp(uid, w, mode), code)
 
     text = (f'{T(uid, "wiz_review")}\n\n'
             f'━━━━━━━━━━━━━━\n'
             f'{side}\n'
             f'{amount}\n'
-            f'{price}{method}\n'
-            f'━━━━━━━━━━━━━━{ttl_line}')
+            f'{price}\n'
+            f'━━━━━━━━━━━━━━')
+    if note:
+        text += f'\n\n{note}'
     if fa:
         text = '\n'.join('\u200f' + ln if ln.strip() else ln
                          for ln in text.split('\n'))
+    method = w.get('method') or ''
+    method_btn = (_btn(T(uid, 'method_set', method=method[:40]), 'p2p:method')
+                  if method else _btn(T(uid, 'method_none'), 'p2p:method'))
     buttons = [[_btn(T(uid, 'publish'), 'p2p:publish')],
+               [method_btn],
+               [_wiz_ttl_btn(uid, w)],
                [_btn(T(uid, 'cancel'), 'p2p:wcancel')]]
+    return text, buttons
+
+
+async def wiz_review(client, event, uid, note=None):
+    """Land on the review card. When the payment method was just typed, the
+    prompt message itself becomes the card again (no extra message); a
+    callback edits its own message, typed input is answered with a new one."""
+    w = _wiz.get(uid) or {}
+    loc = w.pop('panel', None)
+    w['step'] = 'review'
+    w['_ts'] = time.time()
+    text, buttons = _wiz_review_view(uid, note)   # may default w['ttl_secs']
+    _wiz[uid] = w
+    if loc and client is not None and loc[0] and loc[1]:
+        try:
+            tg = getattr(client, 'client', client)   # bot wrapper → telethon
+            await tg.edit_message(loc[0], loc[1], text, buttons=buttons)
+            return
+        except Exception as e:
+            logging.debug(f'p2p review edit {uid}: {e}')
     try:
         await event.edit(text, buttons=buttons)
     except Exception:
@@ -2757,24 +2975,12 @@ async def wiz_publish(client, uid):
             and not (w.get('unit') == 'toman' and w.get('fiat_amount')):
         return None
     mode = w.get('price_mode') or 'fixed'
-    price_disp = w.get('price') or ''
-    fw = fiat_word(uid, w.get('fiat_code') or 'IRT')
-    if w.get('unit') == 'toman' and w.get('fiat_amount') and mode != 'float':
-        price_disp = f'{int(w["fiat_amount"]):,} {fw}'
-    if mode == 'float' and w.get('unit') == 'sats':
-        price_disp = f'{T(uid, "float_tag")} · {fmt(w["sats"])} {sats_word(uid)}'
-    elif mode == 'float':
-        prem = w.get('premium') or 0
-        price_disp = (f'{int(w.get("fiat_amount") or 0):,} {fw} · '
-                      f'{T(uid, "float_tag")} ({prem:+g}%)')
-    elif w.get('unit') == 'toman' and w.get('fiat_amount'):
-        # fiat manual price: price is the toman amount (sats shown in مقدار)
-        price_disp = f'{int(w["fiat_amount"]):,} {fw}'
+    price_disp = _wiz_price_disp(uid, w, mode)
     cur = _exec(
         'INSERT INTO orders (side, maker, sats, price, method, status, created, ttl_secs, '
         'price_mode, fiat_amount, premium, fiat_code) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
         (w['side'], uid, w['sats'], price_disp, w.get('method') or '', 'open',
-         time.time(), w.get('ttl_secs'), mode,
+         time.time(), w.get('ttl_secs') or ORDER_TTLS[1][2], mode,
          w.get('fiat_amount'),
          w.get('premium') if mode == 'float' else None,
          w.get('fiat_code')))
@@ -2788,7 +2994,7 @@ async def wiz_publish(client, uid):
             return oid
         b = _bot()
         o = get_order(oid)
-        card = await order_card(uid, o, channel=True)   # maker's language
+        card = await order_card(uid, o)   # maker's language
         card = '\n'.join(l for l in card.split('\n')
                          if 'مال خودته' not in l and 'own order' not in l.lower())
         if o['side'] == 'sell':
@@ -2979,7 +3185,10 @@ async def take_order(client, uid, oid):
     for party in (buyer, seller):
         _wiz.pop(party, None)
     await audit(client, tid, 'TAKEN', f'🆔 order #{oid} · taker {uid}')
-    await channel_status(oid, '🤝 برداشته شد', delete=True)
+    # the channel mark names the taker's role: taker BUYS a sell order,
+    # SELLS a buy order (side is the ORDER's side, resolved in the claim above)
+    taker_role = 'خریدار' if side == 'sell' else 'فروشنده'
+    await channel_status(oid, f'🤝 برداشته شد — {taker_role}', delete=True)
     tr = get_trade(tid)
     # open a live room panel for both parties
     for party in (buyer, seller):
@@ -3099,7 +3308,8 @@ async def do_fiat(client, uid, tid):
     if cur.rowcount != 1:
         return
     await update_room(client, tid)
-    await reply_to_room(client, tid, tr['seller'], T(tr['seller'], 'ping_fiat'))
+    await reply_to_room(client, tid, tr['seller'],
+                        T(tr['seller'], 'ping_fiat', amount=_deal_amount(tr['seller'], tr)))
     await audit(client, tid, 'FIAT CONFIRMED (buyer pressed paid)')
     logging.info(f'p2p trade #{tid} fiat confirmed by buyer')
 
@@ -3141,13 +3351,34 @@ async def do_release(client, uid, tid):
 _rate_msgs = {}   # (tid, uid) -> (chat_id, msg_id)
 
 
-def _rate_rows(tid, party, ratee, close=True):
-    """Rows of the settlement rating prompt; close=True appends the
-    close-room button (p2p:close reuses the per-party chat-off path)."""
-    rows = [[_btn('⭐' * i, f'p2p:rate:{tid}:{ratee}:{i}')] for i in (1, 2, 3, 4, 5)]
-    if close:
-        rows.append([_btn(T(party, 'room_close'), f'p2p:close:{tid}')])
-    return rows
+def _stars_row(tid, ratee):
+    """The five star counts on ONE row («2⭐» — five star glyphs do not fit
+    a fifth of the keyboard)."""
+    return [_btn(f'{i}⭐', f'p2p:rate:{tid}:{ratee}:{i}') for i in (1, 2, 3, 4, 5)]
+
+
+def _room_shut(tr):
+    """True once p2p:close shut this trade's window — both sides at once
+    (stage C2 item 5)."""
+    return bool(tr.get('chat_off_seller')) and bool(tr.get('chat_off_buyer'))
+
+
+def _rate_rows(tid, party, ratee):
+    """Rows of the settlement rating prompt as it is posted: the stars, and
+    under them «رد کردن» / 'Skip' for the user who will not rate. The
+    close-room button is not here — it shows on this message only after the
+    user rated or skipped (_after_rate_rows), never beside the ask (owner
+    2026-11-25, stage C2 item 6)."""
+    return [_stars_row(tid, ratee),
+            [_btn(T(party, 'skip'), f'p2p:rateskip:{tid}')]]
+
+
+def _after_rate_rows(tid, party, tr):
+    """The rating prompt's buttons once the user rated or skipped: the
+    close-room button, as long as the window is still open."""
+    if not tr or _room_shut(tr):
+        return None
+    return [[_btn(T(party, 'room_close'), f'p2p:close:{tid}')]]
 
 
 async def finish_payout(tid):
@@ -3317,22 +3548,42 @@ def user_link(uid):
     return f'<a href="tg://user?id={uid}">{uid}</a>'
 
 
-async def username_line(uid):
-    """@username of a user, or None + a nudge was sent asking them to set one."""
+_nudged = set()   # (tid, uid): the username nudge went out for this trade party
+
+
+async def username_line(uid, tid):
+    """What an admin reads for a user: '@username'; without one, the Telegram
+    name — plus the nudge asking for a username, ONCE per trade party (an
+    admin who reopens a case must not write to the parties again). '—' when
+    Telegram gives neither. The list is in memory: after a restart a trade's
+    parties can hear the nudge once more."""
     b = _bot()
     try:
         entity = await b.client.get_entity(uid)
-        un = getattr(entity, 'username', None)
-        if un:
-            return f'@{un}'
-        # no username: nudge once per trade party
+    except Exception as e:
+        logging.error(f'p2p username lookup {uid}: {e}')
+        return '—'
+    un = getattr(entity, 'username', None)
+    if un:
+        return f'@{un}'
+    if (tid, uid) not in _nudged:
+        _nudged.add((tid, uid))
         try:
             await b.client.send_message(uid, T(uid, 'username_nudge'))
         except Exception:
             pass
-    except Exception as e:
-        logging.error(f'p2p username lookup {uid}: {e}')
-    return '—'
+    name = ' '.join(x for x in (getattr(entity, 'first_name', None),
+                                getattr(entity, 'last_name', None)) if x)
+    return name or '—'
+
+
+def admin_party(uid, label):
+    """One party of a case the way an admin reads it: the handle / name as a
+    clickable mention — a user who has either is not shown as a raw numeric
+    id — and the clickable numeric id itself when there is neither."""
+    if label and label != '—':
+        return f'<a href="tg://user?id={uid}">{_h(label)}</a>'
+    return user_link(uid)
 
 
 async def admin_case(client, tid, auto=False):
@@ -3342,16 +3593,16 @@ async def admin_case(client, tid, auto=False):
     admins = p2p_admin_ids()
     if not admins:
         return
-    buyer_un = await username_line(tr['buyer'])
-    seller_un = await username_line(tr['seller'])
+    buyer_un = await username_line(tr['buyer'], tid)
+    seller_un = await username_line(tr['seller'], tid)
     b = _bot()
     for adm in admins:
         st = stage_label(adm, tr['stage'])
         reason = T(adm, 'adm_reason', reason=_h(tr["dispute_reason"])) if tr.get('dispute_reason') else ''
         auto_line = T(adm, 'adm_auto') if auto else ''
         text = T(adm, 'adm_case_text', id=tid, auto=auto_line,
-                 buyer=f'{_h(buyer_un)} · {user_link(tr["buyer"])}',
-                 seller=f'{_h(seller_un)} · {user_link(tr["seller"])}',
+                 buyer=admin_party(tr['buyer'], buyer_un),
+                 seller=admin_party(tr['seller'], seller_un),
                  sats=fmt(tr['sats']), fee=fmt(tr['fee']), price=_h(str(tr['price'] or '—')),
                  stage=_h(st), age=_h(_age_label(adm, tr)), reason=reason)
         buttons = [[_btn(T(adm, 'adm_release_btn'), f'p2p:admrel:{tid}'),
@@ -3573,6 +3824,8 @@ def chat_summary(tid, limit=30, trunc=200, uid=None):
     for r in rows:
         role = T(who, 'adm_chat_seller') if r['uid'] == seller else T(who, 'adm_chat_buyer')
         t = r['text'] or ''
+        if r.get('fwd'):   # v33 security: forwarded proof is called out for the admin
+            t = f'{T(who, "fwd_mark")} {t}'
         if len(t) > trunc:
             t = t[:trunc] + '…'
         lines.append(f'{role}: {t}')
@@ -3713,12 +3966,12 @@ async def admin_case_view(client, uid, tid, edit_event=None):
     else:
         # two wallet/username lookups run concurrently — the loading toast
         # on the admcase route covers the wait
-        buyer_un, seller_un = await asyncio.gather(username_line(tr['buyer']),
-                                                   username_line(tr['seller']))
+        buyer_un, seller_un = await asyncio.gather(username_line(tr['buyer'], tid),
+                                                   username_line(tr['seller'], tid))
         reason = T(uid, 'adm_reason', reason=_h(tr["dispute_reason"])) if tr.get('dispute_reason') else ''
         text = T(uid, 'adm_case_view_text', id=tid,
-                 buyer=f'{_h(buyer_un)} · {user_link(tr["buyer"])}',
-                 seller=f'{_h(seller_un)} · {user_link(tr["seller"])}',
+                 buyer=admin_party(tr['buyer'], buyer_un),
+                 seller=admin_party(tr['seller'], seller_un),
                  sats=fmt(tr['sats']), fee=fmt(tr['fee']), price=_h(str(tr['price'] or '—')),
                  stage=_h(stage_label(uid, tr['stage'])), reason=reason,
                  age=_h(_age_label(uid, tr)),
@@ -3730,8 +3983,10 @@ async def admin_case_view(client, uid, tid, edit_event=None):
     await _show_panel(client, uid, text, buttons, edit_event, parse_mode='html')
 
 
-def _home_rows(uid):
-    """Shared P2P home keyboard (single admin entry, in-progress badge)."""
+def _home_rows(uid, link=None):
+    """Shared P2P home keyboard (single admin entry, in-progress badge, and —
+    with the channel's resolved link — the public orders channel, stage C2
+    item 7)."""
     rows = [[_btn(T(uid, 'market'), 'p2p:market'), _btn(T(uid, 'new_order'), 'p2p:new')]]
     n = active_trade_count(uid)
     if n:
@@ -3739,6 +3994,8 @@ def _home_rows(uid):
     rows.append([_btn(T(uid, 'my_orders'), 'p2p:mine'), _btn(T(uid, 'guide'), 'p2p:guide')])
     if is_p2p_admin(uid):
         rows.append([_btn(T(uid, 'admin_panel_btn'), 'p2p:adm')])
+    if link:
+        rows.append([_url_btn(T(uid, 'orders_channel'), link)])
     rows.append([_btn(T(uid, 'back_menu'), 'p2p:exit')])
     return rows
 
@@ -3753,6 +4010,44 @@ async def _admin_gate(event, uid):
         return False
     await event.answer(T(uid, 'admin_only'), alert=True)
     return True
+
+
+def _cb_int(data, idx):
+    """v33 security: int() of one ':'-separated callback field, or None when the
+    (user-forgeable) payload is truncated / not numeric. Callers skip on None
+    instead of letting ValueError/IndexError escape the handler and leave the
+    tap spinning."""
+    try:
+        return int(str(data).split(':')[idx])
+    except (ValueError, IndexError, TypeError):
+        return None
+
+
+def _cb_safe(fn):
+    """v33 security: the single last net under the callback dispatcher. A forged
+    or truncated payload — or any unexpected failure — must never escape
+    on_callback (the tap would spin until Telegram times it out). Logs the
+    branch prefix only (never the user-controlled payload) and answers with the
+    generic `err_internal_short` alert; never re-raises.
+
+    Stage B2: the net used to answer `no_action` ("not your turn / this button
+    is no longer active"), which told a user whose lock / release / cancel tap
+    died on an internal failure that the trade was dead. A failure is a
+    failure; "not your turn" stays where the code actually means it (stale or
+    duplicate presses, forged ids)."""
+    @functools.wraps(fn)
+    async def wrapper(client, event, data):
+        try:
+            return await fn(client, event, data)
+        except Exception as e:
+            uid = getattr(event, 'sender_id', None)
+            branch = ':'.join(str(data).split(':')[:2])
+            logging.error(f'p2p callback {branch} failed for {uid}: {e}')
+            try:
+                await event.answer(T(uid, 'err_internal_short'), alert=True)
+            except Exception:
+                pass
+    return wrapper
 
 
 async def _cb_rate(client, event, uid, data):
@@ -3772,55 +4067,99 @@ async def _cb_rate(client, event, uid, data):
     await save_rating(client, uid, ratee, tid, stars)
 
 
-async def _cb_close(client, event, uid, data):
-    """p2p:close:<tid> — drop the closer's room panel + pin, kill chat.
-    Offered on the settlement rating prompt and the settled room view;
-    only a participant of a DONE/REFUNDED trade closes, exactly once."""
+async def _cb_rateskip(client, event, uid, data):
+    """p2p:rateskip:<tid> — «رد کردن» / 'Skip' on the settlement rating
+    prompt: the user will not rate (the stars stay). What the skip unlocks is
+    the close-room button, which never sits beside the ask (stage C2 item 6).
+    Only a party of a settled trade; a repeat press edits to the same state."""
+    tid = _cb_int(data, 2)
+    tr = get_trade(tid) if tid is not None else None
+    if (not tr or uid not in (tr['buyer'], tr['seller'])
+            or tr['stage'] not in (ST_DONE, ST_REFUNDED)):
+        await event.answer(T(uid, 'no_action'))
+        return
+    await event.answer()
+    loc = _rate_msgs.get((tid, uid))
+    if not loc:
+        return   # the prompt predates this process: nothing to edit
+    other = tr['buyer'] if uid == tr['seller'] else tr['seller']
+    head = T(uid, 'st_refunded') if tr['stage'] == ST_REFUNDED else T(uid, 'st_done')
+    rows = [_stars_row(tid, other)]
+    after = _after_rate_rows(tid, uid, tr)
+    if after:
+        rows += after
     try:
-        tid = int(data.split(':')[2])
-    except (ValueError, IndexError):
+        tg = getattr(client, 'client', client)   # bot wrapper → telethon
+        await tg.edit_message(loc[0], loc[1], f'{head}\n\n{T(uid, "rate_ask")}',
+                              buttons=rows)
+    except Exception as e:
+        logging.debug(f'p2p rate-skip edit {uid}: {e}')
+
+
+async def _cb_close(client, event, uid, data):
+    """p2p:close:<tid> — shut the trade window for BOTH parties: their room
+    panels + pin notes go, the chat relay is cut both ways, each gets the
+    room_closed notice with the way back (stage C2 item 5: it used to close
+    the closer's side only, so the counterparty's panel, pin and chat side
+    outlived the trade). Offered on the settlement rating prompt once the
+    user rated or skipped, and on the settled room view; only a participant
+    of a DONE/REFUNDED trade closes, and the room shuts exactly once — the
+    other side's later press finds nothing left to do."""
+    tid = _cb_int(data, 2)
+    if tid is None:
         await event.answer()
         return  # forged callback data
     tr = get_trade(tid)
     if not tr or uid not in (tr['buyer'], tr['seller']):
         await event.answer(T(uid, 'no_action'))
         return
-    col = 'chat_off_seller' if uid == tr['seller'] else 'chat_off_buyer'
-    # atomic: settled trade AND this side still open — mid-trade or
-    # duplicate presses refuse without touching anything
-    cur = _exec(f'UPDATE trades SET {col}=1, chat_open=0 '
-                f'WHERE id=? AND {col}=0 AND stage IN (?,?)',
+    # atomic: settled trade AND a side still open — mid-trade or duplicate
+    # presses (either side's stale button) refuse without touching anything
+    cur = _exec('UPDATE trades SET chat_off_seller=1, chat_off_buyer=1, chat_open=0 '
+                'WHERE id=? AND (chat_off_seller=0 OR chat_off_buyer=0) AND stage IN (?,?)',
                 (tid, ST_DONE, ST_REFUNDED))
     if cur.rowcount != 1:
         await event.answer(T(uid, 'no_action'))
         return
     await event.answer()
-    # drop his panel (message + its pin) and kill his chat side
+    parties = (tr['buyer'], tr['seller'])
+    # both panels (message + its pin) go; chat_open=0 above cut the chat
     panels = json.loads(tr.get('panels') or '{}')
-    if str(uid) in panels:
-        chat_id, msg_id = panels[str(uid)]
-        try:
-            await client.delete_messages(chat_id, msg_id)
-        except Exception:
-            pass
-        await _del_pin_note(client, chat_id, msg_id)
-        panels.pop(str(uid), None)
+    if panels:
+        for party in parties:
+            chat_msg = panels.pop(str(party), None)
+            if chat_msg:
+                try:
+                    await client.delete_messages(chat_msg[0], chat_msg[1])
+                except Exception:
+                    pass
+                await _del_pin_note(client, chat_msg[0], chat_msg[1])
         _exec('UPDATE trades SET panels=? WHERE id=?', (json.dumps(panels), tid))
-    # the rating prompt's close button flips to its toggled-off state: the
-    # close row is edited away, the stars stay rateable (save_rating pattern)
-    loc = _rate_msgs.get((tid, uid))
-    if loc:
-        other = tr['buyer'] if uid == tr['seller'] else tr['seller']
-        head = T(uid, 'st_refunded') if tr['stage'] == ST_REFUNDED else T(uid, 'st_done')
+    # each rating prompt drops its close row — the window is shut, the button
+    # would be dead; the stars stay rateable, a saved rating stays saved
+    tg = getattr(client, 'client', client)   # bot wrapper → telethon
+    for party in parties:
+        loc = _rate_msgs.get((tid, party))
+        if not loc:
+            continue
+        head = T(party, 'st_refunded') if tr['stage'] == ST_REFUNDED else T(party, 'st_done')
+        if _one('SELECT id FROM ratings WHERE trade_id=? AND rater=?', (tid, party)):
+            text, rows = T(party, 'rate_saved'), None
+        else:
+            other = tr['buyer'] if party == tr['seller'] else tr['seller']
+            text, rows = f'{head}\n\n{T(party, "rate_ask")}', [_stars_row(tid, other)]
         try:
-            tg = getattr(client, 'client', client)   # bot wrapper → telethon
-            await tg.edit_message(loc[0], loc[1], f'{head}\n\n{T(uid, "rate_ask")}',
-                                  buttons=_rate_rows(tid, uid, other, close=False))
+            await tg.edit_message(loc[0], loc[1], text, buttons=rows)
         except Exception as e:
-            logging.debug(f'p2p close-rate edit {uid}: {e}')
-    await notify(client, uid, T(uid, 'room_closed'))
+            logging.debug(f'p2p close-rate edit {party}: {e}')
+    # the panels are gone: the notice is where each trader is left, so it
+    # carries the way back to the P2P home (same button as every other screen)
+    for party in parties:
+        await notify(client, party, T(party, 'room_closed'),
+                     buttons=[[_btn(T(party, 'back_p2p'), 'p2p:home')]])
 
 
+@_cb_safe
 async def on_callback(client, event, data):
     uid = event.sender_id
     init_db()
@@ -3840,7 +4179,7 @@ async def on_callback(client, event, data):
             return
         text = (f'{T(uid, "home_title")}\n\n{T(uid, "home_body")}\n'
                 f'{T(uid, "home_fee")}')
-        await event.edit(text, buttons=_home_rows(uid))
+        await event.edit(text, buttons=_home_rows(uid, await channel_link(client)))
         return
 
     if data == 'p2p:agree':
@@ -3848,7 +4187,7 @@ async def on_callback(client, event, data):
         set_agreed(uid)
         text = (f'{T(uid, "home_title")}\n\n{T(uid, "home_body")}\n'
                 f'{T(uid, "home_fee")}')
-        await event.edit(text, buttons=_home_rows(uid))
+        await event.edit(text, buttons=_home_rows(uid, await channel_link(client)))
         return
 
     if data == 'p2p:exit':
@@ -3859,7 +4198,9 @@ async def on_callback(client, event, data):
 
     if data.startswith('p2p:chat:'):
         await event.answer()
-        tid = int(data.split(':')[2])
+        tid = _cb_int(data, 2)
+        if tid is None:
+            return  # forged callback data
         tr = get_trade(tid)
         if not tr or uid not in (tr['buyer'], tr['seller']):
             return
@@ -3877,18 +4218,39 @@ async def on_callback(client, event, data):
 
     if data.startswith('p2p:pmode:'):
         await event.answer()
-        mode = data.split(':')[2]
+        raw = data.split(':')[2]
         w = _wiz.get(uid) or {}
+        if w.get('step') != 'pmode':
+            return  # stale screen: this draft is not on the price-method step
+        if raw == 'market' and (w.get('unit') == 'sats'
+                                or (w.get('unit') == 'toman' and w.get('fiat_amount'))):
+            # «live rate, no percent»: a float order at exactly the market rate
+            w['price_mode'] = 'float'
+            w['premium'] = 0
+            _wiz[uid] = w
+            await wiz_review(client, event, uid)
+            return
+        mode = 'float' if raw == 'market' else raw
         w['price_mode'] = mode
         if mode == 'fixed' and w.get('unit') == 'toman' and w.get('fiat_amount'):
             # toman-seller manual price: ask how many SATS for his toman amount
             w['step'] = 'sats_price'
             _wiz[uid] = w
-            await event.edit(T(uid, 'wiz_sats_price'))
+            await event.edit(T(uid, 'wiz_sats_price',
+                                fiatamt=f'{int(w["fiat_amount"]):,}',
+                                fiat=fiat_word(uid, w.get('fiat_code') or 'IRT'),
+                                verb=_wiz_verb(uid, w.get('side'))),
+                             buttons=_wiz_cancel_row(uid))
         elif mode == 'fixed':
             w['step'] = 'price'
+            # a typed number carries no unit of its own: the draft takes the
+            # maker's currency here, and every later card reads the word here
+            w['fiat_code'] = w.get('fiat_code') or _wiz_fiat_code(uid)
             _wiz[uid] = w
-            await event.edit(T(uid, 'wiz_price'))
+            await event.edit(T(uid, 'wiz_price', sats=fmt(w.get('sats') or 0),
+                                fiat=fiat_word(uid, w['fiat_code']),
+                                verb=_wiz_verb(uid, w.get('side'))),
+                             buttons=_wiz_cancel_row(uid))
         elif mode == 'float' and w.get('unit') == 'sats':
             # sats + live rate: premium % adjusts the derived fiat value
             w['step'] = 'premium'
@@ -3903,14 +4265,18 @@ async def on_callback(client, event, data):
             w['step'] = 'fiat_amount'
             _wiz[uid] = w
             _rate, _fiat = await bot_fiat_rate(uid)
-            fw = fiat_word(uid, _fiat)
-            txt = T(uid, 'wiz_fiat_amount').replace('تومان', fw).replace('Toman', fw)
+            txt = T(uid, 'wiz_fiat_amount', fiat=fiat_word(uid, _fiat),
+                    verb=_wiz_verb(uid, w.get('side')))
             await event.edit(txt)
         return
 
 
     if data.startswith('p2p:rate:'):
         await _cb_rate(client, event, uid, data)
+        return
+
+    if data.startswith('p2p:rateskip:'):
+        await _cb_rateskip(client, event, uid, data)
         return
 
     if data.startswith('p2p:close:'):
@@ -3958,7 +4324,9 @@ async def on_callback(client, event, data):
             filt = parts[2]
             await show_market(client, uid, filt=filt, idx=0, edit_event=event)
         else:
-            idx = int(parts[2])
+            idx = _cb_int(data, 2)
+            if idx is None or len(parts) != 4:
+                return  # forged callback data
             filt = parts[3]
             step = -1 if parts[1] == 'mprev' else 1
             await show_market(client, uid, filt=filt, idx=idx + step, edit_event=event)
@@ -3977,36 +4345,26 @@ async def on_callback(client, event, data):
 
     if data.startswith('p2p:side:'):
         await event.answer()
+        # `p2p:side:<sell|buy>[:<sats|toman>]` — side and unit in ONE tap
+        parts = data.split(':')
+        if len(parts) < 3 or parts[2] not in ('sell', 'buy') \
+                or (len(parts) > 3 and parts[3] not in ('sats', 'toman')):
+            return  # forged callback data
         w = _wiz.get(uid)
         if not isinstance(w, dict):
             w = {}
-        w['side'] = data.split(':', 2)[2]
-        w['step'] = 'unit'
-        _wiz[uid] = w
-        _rate, _fiat = await bot_fiat_rate(uid)
-        fw = fiat_word(uid, _fiat)
-        await event.edit(f'{T(uid, "unit_ask")}\n\n{T(uid, "fiat_hint")}', buttons=[
-            [_btn(T(uid, 'unit_sats'), 'p2p:unit:sats')],
-            [_btn(T(uid, 'unit_toman').format(fiat=fw), 'p2p:unit:toman')],
-            [_btn(T(uid, 'cancel'), 'p2p:wcancel')]])
+        w['side'] = parts[2]
+        w['unit'] = parts[3] if len(parts) > 3 else 'sats'
+        await _wiz_ask_amount(event, uid, w)
         return
 
     if data.startswith('p2p:unit:'):
+        # a unit screen still open in a chat from before the four-button
+        # first screen: same payload bytes, straight to the amount prompt
         await event.answer()
-        unit = data.split(':')[2]
         w = _wiz.get(uid) or {}
-        w['unit'] = unit
-        if unit == 'sats':
-            w['step'] = 'amount'
-            _wiz[uid] = w
-            txt = T(uid, 'wiz_amount')
-        else:
-            w['step'] = 'fiat_amount'
-            _wiz[uid] = w
-            _rate, _fiat = await bot_fiat_rate(uid)
-            fw = fiat_word(uid, _fiat)
-            txt = T(uid, 'wiz_fiat_amount').replace('تومان', fw).replace('Toman', fw)
-        await event.edit(txt)
+        w['unit'] = data.split(':')[2]
+        await _wiz_ask_amount(event, uid, w)
         return
 
     if data.startswith('p2p:prem:'):
@@ -4026,30 +4384,40 @@ async def on_callback(client, event, data):
         if notice is None:
             await event.edit(T(uid, 'float_no_rate'))
             return
-        await event.edit((notice + '\n\n' if notice else '') + T(uid, 'wiz_method'),
-                         buttons=[[_btn(T(uid, 'skip'), 'p2p:skipmethod')]])
+        await wiz_review(client, event, uid, notice or None)
+        return
+
+    if data == 'p2p:method':
+        # optional step: write a payment method, then come back to the card
+        await event.answer()
+        w = _wiz.get(uid) or {}
+        if w.get('step') != 'review':
+            return
+        w['step'] = 'method'
+        w['panel'] = [getattr(event, 'chat_id', None), getattr(event, 'message_id', None)]
+        _wiz[uid] = w
+        await event.edit(T(uid, 'wiz_method'), buttons=[
+            [_btn(T(uid, 'skip'), 'p2p:skipmethod')],
+            [_btn(T(uid, 'cancel'), 'p2p:wcancel')]])
         return
 
     if data == 'p2p:skipmethod':
+        # «رد کردن»: the prompt closes and the card comes back; a method
+        # typed on an earlier visit is kept
         await event.answer()
         w = _wiz.get(uid) or {}
-        w['method'] = ''
-        w['step'] = 'ttl'
-        _wiz[uid] = w
-        # expiry picker (same as the text path)
-        t_text = T(uid, 'ttl_ask')
-        t_labels = [T(uid, 'ttl_12h'), T(uid, 'ttl_24h'), T(uid, 'ttl_2d')]
-        await event.edit(t_text, buttons=[
-            [_btn(t_labels[0], f'p2p:ttl:{ORDER_TTLS[0][2]}'),
-             _btn(t_labels[1], f'p2p:ttl:{ORDER_TTLS[1][2]}')],
-            [_btn(t_labels[2], f'p2p:ttl:{ORDER_TTLS[2][2]}')],
-            [_btn(T(uid, 'cancel'), 'p2p:wcancel')]])
+        if w.get('step') != 'method':
+            return  # stale screen: no method prompt is open
+        await wiz_review(client, event, uid)
         return
 
     if data.startswith('p2p:ttl:'):
         await event.answer()
         w = _wiz.get(uid) or {}
-        w['ttl_secs'] = int(data.split(':')[2])
+        ttl = _cb_int(data, 2)
+        if ttl is None or ttl not in [r[2] for r in ORDER_TTLS] or w.get('step') != 'review':
+            return  # forged / stale callback data
+        w['ttl_secs'] = ttl
         _wiz[uid] = w
         await wiz_review(client, event, uid)
         return
@@ -4089,10 +4457,19 @@ async def on_callback(client, event, data):
         return
 
     if data.startswith('p2p:ocancel:'):
-        oid = int(data.split(':')[2])
+        oid = _cb_int(data, 2)
+        if oid is None:
+            await event.answer(T(uid, 'no_action'))
+            return  # forged callback data
         o = get_order(oid)
         if o and o['maker'] == uid and o['status'] == 'open':
-            _exec("UPDATE orders SET status='canceled' WHERE id=?", (oid,))
+            # v33 security: a taker can claim the order between the read above
+            # and this write — the UPDATE is status-guarded (closego pattern) and
+            # the cancel proceeds only when it actually flipped the row
+            if _exec("UPDATE orders SET status='canceled' WHERE id=? AND status='open'",
+                     (oid,)).rowcount != 1:
+                await event.answer(T(uid, 'no_action'))   # claimed meanwhile / duplicate press
+                return
             await event.answer('⛔️')
             await channel_status(oid, '⛔️ لغو شد', delete=True)
             await on_callback(client, event, 'p2p:mine')
@@ -4101,7 +4478,10 @@ async def on_callback(client, event, data):
         return
 
     if data.startswith('p2p:closeord:'):
-        oid = int(data.split(':')[2])
+        oid = _cb_int(data, 2)
+        if oid is None:
+            await event.answer(T(uid, 'no_action'))
+            return  # forged callback data
         o = get_order(oid)
         if not o or o['maker'] != uid:
             await event.answer(T(uid, 'no_action'))
@@ -4115,7 +4495,8 @@ async def on_callback(client, event, data):
         await event.answer()
         gap = '\n' if lang_of(uid) == 'fa' else ''
         method = f'\n💳 {T(uid, "method_l")}: {o["method"]}' if o.get('method') else ''
-        price = (await live_price_line(uid, o['sats'], o.get('premium'))
+        price = (await live_price_line(uid, o['sats'], o.get('premium'),
+                                       list_code=order_fiat_code(o))
                  if _is_sats_float(o) else label_val(uid, 'price_l', o['price']))
         amount = label_val(uid, 'amount_l', f'{fmt(o["sats"])} {sats_word(uid)}')
         text = (f'{T(uid, "close_ord_sure")}\n\n'
@@ -4128,7 +4509,10 @@ async def on_callback(client, event, data):
         return
 
     if data.startswith('p2p:closego:'):
-        oid = int(data.split(':')[2])
+        oid = _cb_int(data, 2)
+        if oid is None:
+            await event.answer(T(uid, 'no_action'))
+            return  # forged callback data
         o = get_order(oid)
         if not o or o['maker'] != uid:
             await event.answer(T(uid, 'no_action'))
@@ -4160,7 +4544,9 @@ async def on_callback(client, event, data):
             except Exception:
                 pass
             return
-        oid = int(data.split(':')[2])
+        oid = _cb_int(data, 2)
+        if oid is None:
+            return  # forged callback data
         o = get_order(oid)
         if not o or o['status'] != 'open':
             await event.edit(T(uid, 'order_gone'))
@@ -4176,7 +4562,9 @@ async def on_callback(client, event, data):
 
     if data.startswith('p2p:takego:'):
         await event.answer()
-        oid = int(data.split(':')[2])
+        oid = _cb_int(data, 2)
+        if oid is None:
+            return  # forged callback data
         tid = await take_order(client, uid, oid)
         if tid is None:
             await event.edit(T(uid, 'order_gone'))
@@ -4186,13 +4574,17 @@ async def on_callback(client, event, data):
 
     if data.startswith('p2p:room:'):
         await event.answer()
-        tid = int(data.split(':')[2])
+        tid = _cb_int(data, 2)
+        if tid is None:
+            return  # forged callback data
         await _open_room(client, uid, tid)
         return
 
     if data.startswith('p2p:lock:'):
         await event.answer()
-        tid = int(data.split(':')[2])
+        tid = _cb_int(data, 2)
+        if tid is None:
+            return  # forged callback data
         tr = get_trade(tid)
         if not tr:
             return
@@ -4201,7 +4593,9 @@ async def on_callback(client, event, data):
 
     if data.startswith('p2p:lockgo:'):
         await event.answer()
-        tid = int(data.split(':')[2])
+        tid = _cb_int(data, 2)
+        if tid is None:
+            return  # forged callback data
         try:
             await event.edit(T(uid, 'busy_locking'), buttons=None)
         except Exception:
@@ -4211,7 +4605,9 @@ async def on_callback(client, event, data):
 
     if data.startswith('p2p:fiat:'):
         await event.answer()
-        tid = int(data.split(':')[2])
+        tid = _cb_int(data, 2)
+        if tid is None:
+            return  # forged callback data
         tr = get_trade(tid)
         if not tr:
             return
@@ -4220,7 +4616,9 @@ async def on_callback(client, event, data):
 
     if data.startswith('p2p:fiatgo:'):
         await event.answer()
-        tid = int(data.split(':')[2])
+        tid = _cb_int(data, 2)
+        if tid is None:
+            return  # forged callback data
         try:
             await event.edit(T(uid, 'busy_fiating'), buttons=None)
         except Exception:
@@ -4230,7 +4628,9 @@ async def on_callback(client, event, data):
 
     if data.startswith('p2p:rel:'):
         await event.answer()
-        tid = int(data.split(':')[2])
+        tid = _cb_int(data, 2)
+        if tid is None:
+            return  # forged callback data
         tr = get_trade(tid)
         if not tr:
             return
@@ -4239,7 +4639,9 @@ async def on_callback(client, event, data):
 
     if data.startswith('p2p:relgo:'):
         await event.answer()
-        tid = int(data.split(':')[2])
+        tid = _cb_int(data, 2)
+        if tid is None:
+            return  # forged callback data
         try:
             await event.edit(T(uid, 'st_payout'), buttons=None)
         except Exception:
@@ -4249,7 +4651,9 @@ async def on_callback(client, event, data):
 
     if data.startswith('p2p:cx:'):
         await event.answer()
-        tid = int(data.split(':')[2])
+        tid = _cb_int(data, 2)
+        if tid is None:
+            return  # forged callback data
         tr = get_trade(tid)
         if not tr:
             return
@@ -4258,12 +4662,17 @@ async def on_callback(client, event, data):
 
     if data.startswith('p2p:cxgo:'):
         await event.answer()
-        await request_cancel(client, uid, int(data.split(':')[2]))
+        tid = _cb_int(data, 2)
+        if tid is None:
+            return  # forged callback data
+        await request_cancel(client, uid, tid)
         return
 
     if data.startswith('p2p:dsp:'):
         await event.answer()
-        tid = int(data.split(':')[2])
+        tid = _cb_int(data, 2)
+        if tid is None:
+            return  # forged callback data
         tr = get_trade(tid)
         if not tr:
             return
@@ -4272,7 +4681,9 @@ async def on_callback(client, event, data):
 
     if data.startswith('p2p:dspgo:'):
         await event.answer()
-        tid = int(data.split(':')[2])
+        tid = _cb_int(data, 2)
+        if tid is None:
+            return  # forged callback data
         tr = get_trade(tid)
         if not tr or uid not in (tr['buyer'], tr['seller']) or tr['stage'] not in (ST_LOCKED, ST_FIAT, ST_DISPUTED):
             await notify(client, uid, T(uid, 'no_action'))
@@ -4288,7 +4699,10 @@ async def on_callback(client, event, data):
         if await _admin_gate(event, uid):
             return
         await event.answer()
-        tr = get_trade(int(data.split(':')[2]))
+        tid = _cb_int(data, 2)
+        if tid is None:
+            return  # forged callback data
+        tr = get_trade(tid)
         if not tr:
             await event.edit(T(uid, 'trade_missing')); return
         attempt = _one('SELECT * FROM escrow_fee_attempts WHERE trade_id=?', (tr['id'],))
@@ -4325,8 +4739,12 @@ async def on_callback(client, event, data):
     if data.startswith('p2p:adjudicate:'):
         if await _admin_gate(event, uid):
             return
-        _, _, kind, tid = data.split(':')
-        result = admin_adjudicate(uid, int(tid), kind)
+        parts = data.split(':')
+        tid = _cb_int(data, 3) if len(parts) == 4 else None
+        if tid is None:
+            await event.answer(T(uid, 'no_action'), alert=True); return  # forged
+        kind = parts[2]
+        result = admin_adjudicate(uid, tid, kind)
         if result == 'settled':
             await deliver_trade_notices(client, int(tid))
             tr_done = get_trade(int(tid))
@@ -4337,7 +4755,9 @@ async def on_callback(client, event, data):
     if data.startswith('p2p:feeconfirm:'):
         if await _admin_gate(event, uid):
             return
-        tid = int(data.split(':')[2])
+        tid = _cb_int(data, 2)
+        if tid is None:
+            await event.answer(T(uid, 'no_action'), alert=True); return  # forged
         tr = get_trade(tid)
         if not tr or tr['stage'] != ST_DONE or tr['fee_paid'] or tr['fee_tries'] \
                 or _one('SELECT 1 FROM escrow_fee_attempts WHERE trade_id=?', (tid,)):
@@ -4360,7 +4780,9 @@ async def on_callback(client, event, data):
         if await _admin_gate(event, uid):
             return
         await event.answer()
-        eid = int(data.split(':')[2])
+        eid = _cb_int(data, 2)
+        if eid is None:
+            return  # forged callback data
         row = _one('SELECT * FROM escrow_events WHERE id=?', (eid,))
         if not row:
             await event.edit(T(uid, 'event_missing')); return
@@ -4374,7 +4796,9 @@ async def on_callback(client, event, data):
         if await _admin_gate(event, uid):
             return
         await event.answer()
-        eid = int(data.split(':')[2])
+        eid = _cb_int(data, 2)
+        if eid is None:
+            return  # forged callback data
         _wiz[f'adm:{uid}'] = {'m': 'event_review', 'id': eid, 'ts': time.time()}
         await event.edit(T(uid, 'event_review_prompt'))
         return
@@ -4383,13 +4807,18 @@ async def on_callback(client, event, data):
             return
         # loading toast: the case view performs wallet/username lookups
         await event.answer(T(uid, 'adm_loading_case'))
-        await admin_case_view(client, uid, int(data.split(':')[2]), edit_event=event)
+        tid = _cb_int(data, 2)
+        if tid is None:
+            return  # forged callback data
+        await admin_case_view(client, uid, tid, edit_event=event)
         return
     if data.startswith('p2p:admchat:'):
         if await _admin_gate(event, uid):
             return
         await event.answer()
-        tid = int(data.split(':')[2])
+        tid = _cb_int(data, 2)
+        if tid is None:
+            return  # forged callback data
         await event.edit(chat_summary(tid, 60, uid=uid),
                          buttons=[[_btn(T(uid, 'adm_case_back'), f'p2p:admcase:{tid}')]])
         return
@@ -4397,7 +4826,9 @@ async def on_callback(client, event, data):
         if await _admin_gate(event, uid):
             return
         await event.answer()
-        tuid = int(data.split(':')[3])
+        tuid = _cb_int(data, 3)
+        if tuid is None:
+            return  # forged callback data
         unban_user(tuid)
         try:
             await notify(client, tuid, T(tuid, 'adm_unban_notify'))
@@ -4409,7 +4840,10 @@ async def on_callback(client, event, data):
         if uid != admin_id():
             await event.answer(T(uid, 'adm_owner_only'), alert=True); return
         await event.answer()
-        _exec('DELETE FROM p2p_admins WHERE uid=?', (int(data.split(':')[3]),))
+        target = _cb_int(data, 3)
+        if target is None:
+            return  # forged callback data
+        _exec('DELETE FROM p2p_admins WHERE uid=?', (target,))
         await admin_admins(client, uid, edit_event=event)
         return
     if data == 'p2p:adm':
@@ -4459,8 +4893,8 @@ async def on_callback(client, event, data):
         if (not isinstance(st, dict) or st.get('m') != 'ban2'
                 or time.time() - (st.get('ts') or 0) > 900):
             await event.answer(T(uid, 'adm_ban_expired'), alert=True); return
-        target = int(data.split(':')[3])
-        if target != st.get('target'):
+        target = _cb_int(data, 3)
+        if target is None or target != st.get('target'):
             await event.answer(T(uid, 'adm_ban_mismatch'), alert=True); return
         await event.answer()
         _wiz.pop(f'adm:{uid}', None)
@@ -4477,7 +4911,9 @@ async def on_callback(client, event, data):
         if await _admin_gate(event, uid):
             return
         await event.answer()
-        tid = int(data.split(':')[3])
+        tid = _cb_int(data, 3)
+        if tid is None:
+            return  # forged callback data
         tr = get_trade(tid)
         if tr and tr['stage'] == ST_LOCKING:
             cur = _exec("UPDATE trades SET stage=?, updated=? WHERE id=? AND stage=? AND COALESCE(safety_version,0)>=1 AND COALESCE(lock_sent,0)=0",
@@ -4520,7 +4956,9 @@ async def on_callback(client, event, data):
         if await _admin_gate(event, uid):
             return
         await event.answer()
-        tid = int(data.split(':')[2])
+        tid = _cb_int(data, 2)
+        if tid is None:
+            return  # forged callback data
         tr = get_trade(tid)
         if tr and (tr['safety_version'] or 0) < 1:
             nonce = issue_escrow_confirmation(uid, tid, 'legacy_release')
@@ -4534,7 +4972,9 @@ async def on_callback(client, event, data):
         if await _admin_gate(event, uid):
             return
         await event.answer()
-        tid = int(data.split(':')[2])
+        tid = _cb_int(data, 2)
+        if tid is None:
+            return  # forged callback data
         tr = get_trade(tid)
         if tr and (tr['safety_version'] or 0) < 1:
             nonce = issue_escrow_confirmation(uid, tid, 'legacy_refund')
@@ -4648,8 +5088,12 @@ async def on_text(client, event, text):
         except Exception:
             pass
         try:
+            # v33 security: the body is the OTHER user's free text — send it
+            # plain, never through the client's default Markdown (links,
+            # mentions and formatting a user could plant in a bot message).
             await client.send_message(other, T(uid, 'chat_relay_msg',
-                                               tid=tr['id'], text=text))
+                                               tid=tr['id'], text=text),
+                                      parse_mode=None)
             await event.respond(T(uid, 'msg_sent'))
         except Exception as e:
             logging.error(f'p2p chat relay {uid}: {e}')
@@ -4659,8 +5103,9 @@ async def on_text(client, event, text):
     # wizard capture — LAST: an open trade room's chat always outranks a
     # half-finished order wizard, so a stale step can never swallow room text
     w = _wiz.get(uid)
-    if w and isinstance(w, dict) and w.get('step') in ('amount', 'price', 'sats_price', 'method', 'ttl', 'fiat_amount', 'premium', 'unit', 'pmode'):
-        # ttl is button-only; free text in that step falls through to chat/wallet
+    if w and isinstance(w, dict) and w.get('step') in ('amount', 'price', 'sats_price', 'method', 'fiat_amount', 'premium', 'unit', 'pmode'):
+        # the review card is button-only (its step is not in this tuple):
+        # free text while it is up falls through to chat/wallet
         result = await wiz_text(client, event, uid, text)
         if result and _wiz.get(uid) is w:
             _wiz[uid] = w          # persist mutations back to the shelf
@@ -4679,13 +5124,20 @@ async def on_photo(client, event):
     if not tr or not tr.get('chat_open') or tr['stage'] not in (ST_LOCKING, ST_LOCKED, ST_FIAT, ST_DISPUTED, ST_PAYOUT, ST_REFUND, ST_DONE, ST_REFUNDED):
         return False
     other = tr['buyer'] if uid == tr['seller'] else tr['seller']
+    # v33 security: a FORWARDED photo is not the sender's own proof (a screenshot
+    # of somebody else's receipt) — flag it in the relay caption, the stored
+    # chat row and the admin case view
+    fwd = bool(getattr(event, 'fwd_from', None))
     try:
-        _exec('INSERT INTO chat_msgs (tid, uid, text, at) VALUES (?,?,?,?)',
-              (tr['id'], uid, '[📷 عکس]', time.time()))
+        _exec('INSERT INTO chat_msgs (tid, uid, text, at, fwd) VALUES (?,?,?,?,?)',
+              (tr['id'], uid, '[📷 عکس]', time.time(), 1 if fwd else 0))
     except Exception:
         pass
     try:
-        await client.send_file(other, event.photo, caption=f'💬 #{tr["id"]}')
+        caption = f'💬 #{tr["id"]}'
+        if fwd:
+            caption = f'{T(other, "fwd_mark")} {caption}'
+        await client.send_file(other, event.photo, caption=caption)
         await event.respond('✅')
         return True
     except Exception as e:
@@ -4741,15 +5193,17 @@ def active_trade_count(uid):
 
 
 def main_menu_button(uid):
-    """Returns a button row for the bot's main menu, or None when hidden.
-    Shows an in-progress badge that jumps straight back into the trade room."""
+    """Returns the P2P button for the bot's main menu, or None when hidden.
+    The wallet menu puts it in the money row next to Convert; the label is
+    the plain «معامله» and an in-progress badge jumps straight back
+    into the trade room."""
     if not enabled_for(uid):
         return None
     n = active_trade_count(uid)
+    label = T(uid, 'p2p_btn')
     if n > 0:
-        badge = T(uid, 'p2p_btn_active', n=n)
-        return _btn(f'🤝 P2P {badge}', 'p2p')
-    return _btn('🤝 P2P', 'p2p')
+        return _btn(f"{label} {T(uid, 'p2p_btn_active', n=n)}", 'p2p')
+    return _btn(label, 'p2p')
 
 async def deep_link_take(client, uid, oid):
     """Channel deep link → same path as pressing Take inside the bot."""

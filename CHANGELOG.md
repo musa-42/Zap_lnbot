@@ -1,5 +1,52 @@
 # Changelog — Zap Wallet Bot
 
+## v3.6 (2026-11-27)
+
+Production sync: zap_wallet_bot_v33.py replaces zap_wallet_bot_v32.py (removed
+from the repo; git history keeps it).
+
+- v33 data-dir layout: new zap_paths.py is the single source of truth for the
+  data directory (ZAP_DATA_DIR from the process environment, else the working
+  directory) — bot DB, P2P DB, escrow wallet/seed and .env all live there; a
+  startup guard refuses to run against an empty data dir (a fresh install
+  bypasses it with ZAP_ALLOW_EMPTY_DATA_DIR=1)
+- Fix: pasted invoices that carry a `lightning:` prefix no longer fail at
+  payment preparation
+- P2P: «📢 کانال سفارش‌ها» button on the P2P home and the market opens the
+  orders channel; the link is overridable via P2P_CHANNEL_LINK
+- P2P: order wizard asks 4-6 interactions instead of 9; fixed price is digits
+  only, stored with its currency word
+- P2P: one plain word per term in the trade window and market; the room head
+  names your role («نقش تو: خریدار»); shorter reputation line («کاربر جدید»,
+  «{trades} معامله موفق»); the room panel shows the counterparty's reputation
+  at take time
+- P2P: report button available from the lock on; timers shown in hours and
+  minutes; one star row; the close button follows the rating («رد کردن») and
+  one close shuts the trade window for both parties
+- P2P: admin cards name the parties; channel cards carry the full rate spec;
+  an order's price shows in the order's currency, never the reader's
+- P2P fixes: «تومان تومان» and dead button names removed, one ✅ on the deposit
+  instruction, done-card wording per owner, take mark names the taker's role
+- Home/menu: four-row main menu with P2P next to Convert and currency on top
+  of Settings; home card numbers bolded; short «🤝 Trade» and convert labels
+- Tokens: held conversions self-heal via a boot pass + 60s evidence-only
+  sweeper; the conversion evaluator recognizes the RECEIVE+TOKEN(USDB)+AMM and
+  RECEIVE+AMM settlement shapes
+- Send/receive: conclusive rejections fail with the reason instead of
+  "still processing"; the payment recheck probes the send status when the
+  invoice is at hand; LNURL-pay amount-range errors are localized; BOLT11
+  invoice creation passes the SDK 0.28 preimage arg
+- Security: /debug answers only the owner / P2P admins; generic err_internal_short
+  instead of raw exception text; send-password lockout escalates 15 min → 24 h;
+  per-user token bucket (12/20s budget) in front of the SDK read lookups
+- Security: user-controlled text rendered inert — invoice memos in history
+  rows, zap/tip display names, P2P audit reasons, trade-chat relay (plain
+  text), ff.io order log; forwarded fiat-proof photos are flagged
+- Security: forged P2P callback payloads can no longer kill the dispatcher
+  (internal errors reported, not no_action); p2p:ocancel is status-guarded
+  against a check-then-act race; temp DB snapshots are 0600, exclusive and
+  always removed (umask 0077 at startup)
+
 ## v3.5 (2026-11-20)
 
 - Live-rate order/trade cards show the actual fiat price (flag + amount +

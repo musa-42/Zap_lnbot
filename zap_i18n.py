@@ -33,7 +33,6 @@ LANG_NAMES = {
 
 # ===================== Translations =====================
 EN = {
-    'financial_paused': 'Payments here are paused for safety. Contact support for reconciliation.',
     'deposit_tracking_paused': 'Deposit tracking is temporarily unavailable; check your wallet history.',
     'deposit_fee_paused': 'Service fee collection is temporarily paused.',
     'payment_hold': '⏳ Payment status is pending or unknown. Do not retry; contact support for reconciliation.',
@@ -42,11 +41,16 @@ EN = {
     # read-only background recheck resolves the message. Key kept: zap
     # wallet v31 still renders it.
     'payment_processing_status': "⏳ Payment is processing… I'll update this message in a moment.",
-    'payment_still_processing': "⏳ Payment is still processing. Do not retry; if it has not arrived within 10 minutes, contact support.\n\n🆔 ID: `{payment_id}`",
+    'payment_still_processing': "⏳ Payment is still processing. Do not retry; the result will be posted here.\n\n🆔 ID: `{payment_id}`",
+    'payment_still_processing_noid': "⏳ Payment is still processing. Do not retry; the result will be posted here.",
     # conclusive duplicate: the invoice's payment hash was already submitted
     # (already-paid invoice re-confirmed); the network rejected the new send.
     'payment_duplicate_invoice': "✅ This invoice was already paid or submitted — no need to send it again.\n\nIf you think this is a mistake, check your history or contact support.",
     'payment_failed': '❌ Payment failed.',
+    # conclusive send rejection (2026-11-21 insufficient-funds incident):
+    # the send was refused outright, nothing was sent — show the reason.
+    'payment_failed_reason': "❌ Payment failed.\n\n📜 Reason: {reason}",
+    'reason_insufficient_funds': "Insufficient funds",
     'batch_password_required': 'Enter your send password in this private chat to send this batch.',
     'batch_password_retry': 'Incorrect password. Try again.',
     'batch_password_failed': 'This batch is no longer available. Start Batch Pay again.',
@@ -72,8 +76,9 @@ EN = {
     'btn_try_again': '🔄 Try Again',
     'btn_skip': '⏭ Skip',
     'balance_line': '💰 Balance: {amount}',
-    # owner order 2026-11-20: the USDB dollar balance is user-facing
-    'usdb_balance_line': '💵 Dollar balance: {amount} USDB',
+    # owner order 2026-11-20: the USDB dollar balance is user-facing;
+    # numeric values bolded (same ** markup as every existing bold key)
+    'usdb_balance_line': '💵 Dollar balance: **{amount} USDB**',
     'backup_seed_hint': '🛡 Back up your seed in ⚙️ Settings',
 
     # ---- tools ----
@@ -91,7 +96,7 @@ EN = {
     'settings_title': '⚙️ **Settings**',
     'btn_backup_seed': '🔐 Backup Seed',
     'btn_restore': '🔄 Restore Wallet',
-    'btn_deposits': '📦 Unclaimed Deposits',
+    'btn_deposits': '📦 Unregistered deposits',
     'btn_ln_address': '⚡ Lightning Address',
     'btn_change_fiat': '💱 Fiat Currency',
     'btn_send_password': '🔒 Send Password',
@@ -279,7 +284,6 @@ EN = {
     # item 24 codes — human wording in the UI/UX pass (owner decision #8 lifted);
     # rendered inside err_generic ('❌ {error}')
     'tok_no_routes': 'No route available right now. Try again in a few minutes.',
-    'tok_conversion_unconfirmed': 'Conversion not confirmed yet. Check your balance before retrying.',
     'tok_invalid_amount': 'Invalid amount. Send a number like 10 or 10.5.',
     'tok_route_no_usdb': 'This route is currently unavailable. Pick another network.',
     'tok_unknown_provider': 'Unknown provider on this route. Try again or pick another network.',
@@ -296,13 +300,11 @@ EN = {
     'tok_dep_hold': '⚠️ Your deposit arrived, but adding it to your sats balance is on hold pending review. Do not retry; support will reconcile it.',
     'tok_dep_refunded': '↩️ The conversion was returned; the amount stays in your balance.',
     'tok_dep_failed': '❌ Adding the deposit to your sats balance failed; the amount stays in your balance. Try again in a little while.',
-    'token_wd_topup_proforma': '💳 Withdraw {amount} {asset}\n\nDebited from your balance: {debit} sats (incl. fee {fee} sats)\n\nProceed?',
     'token_wd_short_both': '❌ Too much. Sats balance: **{sats}**\nThis withdrawal needs about **{need_sats}**.\nSend a smaller amount:',
     'token_wd_auto_topup': '🔄 Includes automatically converting {sats} sats → {usdb} USDB',
     'token_wd_topup_running': '⏳ Preparing your withdrawal…',
-    'token_wd_usd_note': '~ This amount is approximately {dollars} dollars at the quoted rate; the token amount itself is delivered exactly.',
     # ---- convert section (owner order 2026-11-20): sats <-> USDB ----
-    'btn_convert': '💱 Convert (sats ↔ dollars)',
+    'btn_convert': '💱 Convert',
     'btn_cnv_s2u': '🪙 Sats → Dollars',
     'btn_cnv_u2s': '💵 Dollars → Sats',
     'btn_cnv_max': '💰 Max',
@@ -408,6 +410,8 @@ EN = {
     'dt_invalid_id': '❌ Invalid payment ID',
     'err_alert_line': '❌ Error: {error}',
     'err_bare': '❌ {error}',
+    'err_internal_short': '⚠️ Something went wrong. Please try again shortly.',
+    'rate_limited': '⏳ That was a bit too fast. Wait a few seconds and try again.',
     'exit_addr_invalid': "❌ That doesn't look like a Bitcoin address. Try again or Cancel.",
     'exit_broadcast_help': '📡 **How to broadcast (important):**\n• Broadcast in the order above — each tx depends on the ones before it.\n• Pairs: each tx with a `cpfp:` line must go WITH its CPFP child in one package (`bitcoin-cli submitpackage \'["<parent>","<child>"]\'`). Public APIs reject the zero-fee parent alone.\n• Txs WITHOUT a cpfp line (fan-out / sweep) broadcast alone, anywhere (e.g. mempool.space/api/tx).\n• Some steps have timelocks — wait for them to mature before broadcasting (can take days; that\'s normal for emergency exits).',
     'exit_expired': '❌ Prepared exit expired — start again.',
@@ -716,9 +720,9 @@ EN = {
     'btn_view_explorer': '🔍 View on Explorer',
     'hist_details': 'Details',
     # owner order 2026-11-20: no leading newline — the home-card builder
-    # separates blocks with a blank line itself
-    'rate_line_sat': '{emoji} **1 sat ≈** {value:,.0f} {code}',
-    'rate_line_unit': '{emoji} **1 {code} ≈** {value:,} sats',
+    # separates blocks with a blank line itself; whole value span bolded
+    'rate_line_sat': '{emoji} **1 sat ≈ {value:,.0f} {code}**',
+    'rate_line_unit': '{emoji} **1 {code} ≈ {value:,} sats**',
 
     # /zap + tip flow (owner-sanctioned translation pass; flow logic frozen)
     'zap_groups_only': '⚡ Zap command only works in groups!',
@@ -754,14 +758,18 @@ EN = {
 
 # Full translations for major languages; partial packs fall back to EN per key.
 FA = {
-    'financial_paused': 'این پرداخت‌ها فعلاً برای حفظ امنیت متوقف شده‌اند. برای بررسی به پشتیبانی پیام بده.',
     'deposit_tracking_paused': 'پیگیری واریز فعلاً در دسترس نیست؛ تاریخچه کیف پولت را بررسی کن.',
     'deposit_fee_paused': 'دریافت کارمزد سرویس فعلاً متوقف است.',
     'payment_hold': '⏳ وضعیت پرداخت در انتظار یا نامشخصه. دوباره ارسال نکن؛ برای بررسی با پشتیبانی تماس بگیر.',
     'payment_processing_status': '⏳ پرداخت در حال پردازش است… چند لحظه صبر کن؛ همین‌جا خبر می‌دم.',
-    'payment_still_processing': '⏳ پرداخت هنوز در حال پردازش است. دوباره تلاش نکن؛ اگر تا ۱۰ دقیقه دیگر به مقصد نرسید به پشتیبانی پیام بده.\n\n🆔 شناسه: `{payment_id}`',
+    'payment_still_processing': '⏳ پرداخت هنوز در حال پردازش است. دوباره تلاش نکن؛ نتیجه همین‌جا اعلام می‌شود.\n\n🆔 شناسه: `{payment_id}`',
+    'payment_still_processing_noid': '⏳ پرداخت هنوز در حال پردازش است. دوباره تلاش نکن؛ نتیجه همین‌جا اعلام می‌شود.',
     'payment_duplicate_invoice': '✅ این فاکتور قبلاً پرداخت شده یا ثبت شده؛ دوباره فرستادنش لازم نیست.\n\nاگه فکر می‌کنی اشتباهه، از تاریخچه چک کن یا با پشتیبانی تماس بگیر.',
     'payment_failed': '❌ پرداخت ناموفق بود.',
+    # رد قطعی ارسال (رخداد ۲۰۲۶-۱۱-۲۱ موجودی ناکافی): ارسال رد شد،
+    # چیزی ارسال نشد — دلیل نمایش داده می‌شود.
+    'payment_failed_reason': '❌ پرداخت ناموفق بود.\n\n📜 دلیل: {reason}',
+    'reason_insufficient_funds': 'موجودی کافی نیست',
     'batch_password_required': 'رمز ارسال رو در همین گفتگوی خصوصی وارد کن تا این دسته ارسال شود.',
     'batch_password_retry': 'رمز اشتباهه. دوباره تلاش کن.',
     'batch_password_failed': 'این دسته دیگر در دسترس نیست. ارسال گروهی را از نو شروع کن.',
@@ -776,9 +784,10 @@ FA = {
     'btn_confirm': '✅ تایید', 'btn_try_again': '🔄 تلاش دوباره', 'btn_skip': '⏭ رد کردن',
     'btn_wd_all': '💰 برداشت کل موجودی',
     # owner order 2026-11-20: each home-card block gets breathing room —
-    # label on its own line, value lines under it
+    # label on its own line, value lines under it; numeric values bolded
+    # (same ** markup as every existing bold key), labels stay plain
     'balance_line': '💰 موجودی ساتوشی:\n{amount}',
-    'usdb_balance_line': '💵 موجودی دلاری:\n{amount} USDB',
+    'usdb_balance_line': '💵 موجودی دلاری:\n**{amount} USDB**',
     'backup_seed_hint': '🛡 عبارت بازیابی رو در ⚙️ تنظیمات بکاپ بگیر',
     'tools_title': '🧰 **ابزارها**\n\nیک ابزار انتخاب کن:',
     'btn_calculator': '🧮 ماشین حساب', 'btn_fees': '⛽ کارمزد شبکه',
@@ -787,7 +796,7 @@ FA = {
     'btn_sign_msg': '✍️ امضای پیام', 'btn_language': '🌐 زبان',
     'settings_title': '⚙️ **تنظیمات**',
     'btn_backup_seed': '🔐 بکاپ عبارت بازیابی', 'btn_restore': '🔄 بازیابی کیف پول',
-    'btn_deposits': '📦 واریزی‌های ادعا نشده', 'btn_ln_address': '⚡ آدرس لایتنینگ',
+    'btn_deposits': '📦 واریزی‌های ثبت‌نشده', 'btn_ln_address': '⚡ آدرس لایتنینگ',
     'btn_change_fiat': '💱 ارز پایه', 'btn_send_password': '🔒 رمز ارسال',
     'btn_private_mode': '👻 حالت خصوصی', 
     'select_language': '🌐 **زبان**\n\nفعلی: {current}',
@@ -960,7 +969,6 @@ FA = {
     'dep_max_note': '⬆️ حداکثر واریز: **{amount} دلار**{sats}',
     # item 24 codes — fa migrated in the UI/UX pass (owner decision #8 lifted)
     'tok_no_routes': 'فعلاً مسیری در دسترس نیست. چند دقیقه دیگه دوباره امتحان کن.',
-    'tok_conversion_unconfirmed': 'تبدیل هنوز تأیید نشده. قبل از تلاش دوباره موجودیت رو چک کن.',
     'tok_invalid_amount': 'مبلغ نامعتبره. یه عدد مثل 10 یا 10.5 بفرست.',
     'tok_route_no_usdb': 'این مسیر فعلاً در دسترس نیست. یه شبکه دیگه انتخاب کن.',
     'tok_unknown_provider': 'ارائه‌دهنده این مسیر شناسایی نشد. دوباره امتحان کن یا شبکه دیگه‌ای انتخاب کن.',
@@ -977,13 +985,11 @@ FA = {
     'tok_dep_hold': '⚠️ واریزی‌ت رسید، ولی افزودنش به موجودی ساتوشی فعلاً در انتظار بررسیه. دوباره تلاش نکن؛ پشتیبانی رسیدگی می‌کنه.',
     'tok_dep_refunded': '↩️ تبدیل برگشت خورد؛ مبلغ توی موجودیت می‌مونه.',
     'tok_dep_failed': '❌ افزودن واریزی به موجودی ساتوشی انجام نشد؛ مبلغ توی موجودیت می‌مونه. یه کم بعد دوباره امتحان کن.',
-    'token_wd_topup_proforma': '💳 برداشت {amount} {asset}\n\nکسر از موجودی: {debit} sats (شامل کارمزد {fee} sats)\n\nتأیید می‌کنی؟',
     'token_wd_short_both': '❌ بیشتر از موجودیه. موجودی ساتوشی: **{sats}**\nاین برداشت حدوداً **{need_sats}** می‌خواد.\nعدد کمتری بفرست:',
     'token_wd_auto_topup': '🔄 شامل تبدیل خودکار {sats} sats به {usdb} USDB',
     'token_wd_topup_running': '⏳ در حال آماده‌سازی برداشت…',
-    'token_wd_usd_note': '~ این مبلغ حدوداً معادل {dollars} دلار به نرخ لحظه‌ایه؛ خود مبلغ توکن دقیقاً همین‌قدر واریز می‌شه.',
     # ---- بخش تبدیل (ساتوشی ↔ دلار) — دستور مالک 2026-11-20 ----
-    'btn_convert': '💱 تبدیل (ساتوشی ↔ دلار)',
+    'btn_convert': '💱 تبدیل',
     'btn_cnv_s2u': '🪙 ساتوشی به دلار',
     'btn_cnv_u2s': '💵 دلار به ساتوشی',
     'btn_cnv_max': '💰 حداکثر',
@@ -1089,6 +1095,8 @@ FA = {
     'dt_invalid_id': '❌ شناسه پرداخت نامعتبره',
     'err_alert_line': '❌ خطا: {error}',
     'err_bare': '❌ {error}',
+    'err_internal_short': '⚠️ یه مشکلی پیش اومد. کمی بعد دوباره امتحان کن.',
+    'rate_limited': '⏳ خیلی تند می\u200cزنی! چند ثانیه صبر کن و دوباره امتحان کن.',
     'exit_addr_invalid': '❌ این به نظر آدرس بیت\u200cکوین نمی\u200cآید. دوباره تلاش کن یا انصراف بده.',
     'exit_broadcast_help': '📡 **راهنمای پخش تراکنش\u200cها (مهم):**\n• به\u200cترتیبِ بالا پخش کن — هر تراکنش به تراکنش\u200cهای قبلی وابسته است.\n• جفت\u200cها: هر تراکنشی که خط `cpfp:` دارد باید همراه فرزند CPFP خودش در یک پکیج ارسال شود (`bitcoin-cli submitpackage \'["<parent>","<child>"]\'`). سرویس\u200cهای عمومی والد بدون کارمزد را تنها نمی\u200cپذیرند.\n• تراکنش\u200cهای بدون خط cpfp (fan-out / sweep) را می\u200cتوان تنها و هرجا پخش کرد (مثلاً mempool.space/api/tx).\n• بعضی مراحل تایم\u200cلاک دارند — قبل از پخش صبر کن بالغ شوند (ممکن است چند روز طول بکشد؛ برای خروج اضطراری طبیعی است).',
     'exit_expired': '❌ خروج آماده\u200cشده منقضی شده — از نو شروع کن.',
@@ -1397,8 +1405,8 @@ FA = {
     'queue_total': '💰 **جمع کل صف: {total:,} sats**',
     'btn_view_explorer': '🔍 نمایش در اکسپلورر',
     'hist_details': 'جزئیات',
-    'rate_line_sat': 'نرخ:\n**1 sats ≈** {value:,.0f} {code} {emoji}',
-    'rate_line_unit': 'نرخ:\n**1 {code} ≈** {value:,} sats {emoji}',
+    'rate_line_sat': 'نرخ:\n**1 sats ≈ {value:,.0f} {code}** {emoji}',
+    'rate_line_unit': 'نرخ:\n**1 {code} ≈ {value:,} sats** {emoji}',
 
     # جریان /zap و انعام (مهاجرت مصوب مالک؛ منطق جریان دست‌نخورده)
     'zap_groups_only': '⚡ دستور زپ فقط توی گروه‌ها کار می‌کنه!',
